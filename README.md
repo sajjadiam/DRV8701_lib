@@ -50,11 +50,11 @@ MCU / RTOS / Bare metal
 
 **One instance owns one physical device.** An instance never owns global HAL state and does not allocate memory.
 
-Proposed repository layout:
+Repository layout (planned source files):
 
 ```text
-include/drv8701.h          Public types, commands and callbacks
-include/drv8701_port.h     MCU-agnostic port contract
+src/drv8701.h              Public types, commands and callbacks
+src/drv8701_port.h         MCU-agnostic port contract
 src/drv8701.c              Common state machine and variant encoding
 ports/stm32/               Optional STM32 example integration
 examples/                  Bare-metal and RTOS use cases
@@ -63,7 +63,7 @@ docs/ARCHITECTURE.md       Behavioral specification
 docs/CODING_GUIDELINES.md  Mandatory C11 / Doxygen conventions
 ```
 
-This structure is a **proposal**, not a claim about repository contents.
+All core C source and header files reside together in `src/`; no separate `include/` directory is used. All tests, mocks and fixtures belong under `tests/`. Directories are initialized with `.gitkeep`; the listed core source files are planned, not implemented yet.
 
 ## Non-blocking and event-driven contract
 
