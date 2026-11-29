@@ -1,9 +1,17 @@
-/** @file drv8701.h
- * @brief Scheduler-independent non-blocking C11 DRV8701E/P driver contract.
- * @details Unless marked ISR-safe, calls are serialized by one owner. No heap,
- * internal event queue, dispatcher or scheduler. Getters may be called from
- * the optional callback; mutating APIs and process may not be reentered.
- * OK means applied in software, PENDING means accepted but incomplete.
+/**
+ * @file drv8701.h
+ * @brief Public interface for the DRV8701E/P motor gate driver.
+ *
+ * @details Defines the C11 API, configuration, diagnostics and caller-owned instance storage for
+ *     full-bridge and half-bridge operation. The driver is non-blocking and scheduler-independent;
+ *     it owns no heap, event queue, dispatcher or timer manager.
+ *
+ * @note Unless explicitly marked ISR-safe, functions must run in one serialized owner context.
+ *     Getters are permitted from the optional callback; mutating APIs and process are not
+ *     reentrant.
+ * @note DRV8701_OK denotes completion of the software operation. DRV8701_PENDING denotes acceptance
+ *     without completion. Neither implies mechanical motion or measured output.
+ * @see drv8701_port.h, drv8701_config.h
  */
 #ifndef DRV8701_H
 #define DRV8701_H
@@ -113,11 +121,20 @@ typedef struct {
     drv8701_time_t timestamp_us; /**< Observation or transition time. */
     drv8701_status_t status; /**< Result associated with notification. */
 } drv8701_event_t;
-/** @brief Optional owner-context callback invoked only by process.
- * @param handle Read-only access through documented getters.
- * @param event Borrowed until callback returns; copy before posting elsewhere.
- * @param user_context Application-owned pointer.
- * @warning Must be bounded, non-blocking and non-reentrant.
+/**
+ * @brief Receives optional driver notifications in the owner context.
+ *
+ * @details Notifications are coalesced rather than queued. Use the corresponding getter for the
+ *     latest complete record. The callback runs synchronously within drv8701_process().
+ *
+ * @param[in] handle Instance that generated the notification; access through read-only getters.
+ * @param[in] event Borrowed event record, valid until the callback returns. Copy it before
+ *     asynchronous posting.
+ * @param[in] user_context Application-owned context supplied in drv8701_config_t; may be NULL.
+ *
+ * @warning Must be bounded and non-blocking. Do not call mutating driver APIs or reenter
+ *     drv8701_process().
+ * @see drv8701_event_t, drv8701_process()
  */
 typedef void (*drv8701_event_callback_t) (
     drv8701_handle_t *handle,
@@ -226,133 +243,596 @@ struct drv8701_handle {
 #endif
 };
 
-/** @brief Validate and claim port with nSLEEP low; sleep guard completes via process.
- * @param handle Zero-initialized instance. @param config Configuration copied.
- * @return PENDING while sleep guard runs, or error. No automatic wake.
+/**
+ * @brief Initializes a caller-owned driver instance.
+ *
+ * @details Validates the configuration, claims the port and establishes safe outputs with nSLEEP
+ *     low. The sleep-entry guard is completed by drv8701_process(). No wake or motion is requested.
+ *
+ * @param[in,out] handle Pointer to a zero-initialized instance, or an instance successfully
+ *     deinitialized.
+ * @param[in] config Configuration copied into the instance; the referenced port descriptor and
+ *     contexts must remain valid throughout ownership.
+ *
+ * @retval DRV8701_PENDING Initialization accepted; service the sleep-entry guard until SLEEP.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_UNSUPPORTED The requested feature is unavailable in the selected variant,
+ *     topology, board, port, or build.
+ * @retval DRV8701_ERROR_OUT_OF_RANGE The requested value exceeds a documented driver or board
+ *     limit.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre The instance is not already initialized and the board has safe reset-time output levels.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @see drv8701_process(), drv8701_deinit(), drv8701_wake_up()
  */
 drv8701_status_t drv8701_init(drv8701_handle_t *handle, const drv8701_config_t *config);
-/** @brief Inhibit, quiesce IRQ/ADC and release port; no waiting.
- * @param handle Initialized instance. @return OK, or error with inhibit retained.
+/**
+ * @brief Releases the resources owned by a driver instance.
+ *
+ * @details Inhibits motion, invalidates pending operations, quiesces ADC and interrupt producers
+ *     and releases the port. No operation may block while waiting for a peripheral.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ *
+ * @retval DRV8701_OK Resources released and the instance may be initialized again.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @warning If resource release fails, do not reuse or destroy the instance; the inhibit is retained
+ *     and the failure must be handled.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @see drv8701_init()
  */
 drv8701_status_t drv8701_deinit(drv8701_handle_t *handle);
-/** @brief Request sleep, invalidate motion and cancel acquisition.
- * @param handle Instance. @return PENDING, OK if already asleep, or error.
+/**
+ * @brief Requests entry into the hardware sleep state.
+ *
+ * @details Cancels pending motion and acquisition, applies safe control signals and lowers nSLEEP.
+ *     The configured sleep guard is evaluated by drv8701_process(). A software fault latch is not
+ *     cleared by sleep.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ *
+ * @retval DRV8701_OK The instance is already asleep.
+ * @retval DRV8701_PENDING Sleep transition accepted; the guard remains outstanding.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @see drv8701_wake_up(), drv8701_process(), drv8701_recover()
  */
 drv8701_status_t drv8701_sleep(drv8701_handle_t *handle);
-/** @brief Start guarded wake without replaying any motion.
- * @param handle Instance. @return PENDING, OK if ready, or error.
+/**
+ * @brief Requests a guarded wake-up transition.
+ *
+ * @details Prepares non-driving outputs, raises nSLEEP and starts the configured wake guard. READY
+ *     requires elapsed guard time, applicable fault checks and confirmation of required analog
+ *     settings. A previous motion command is never replayed.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ *
+ * @retval DRV8701_OK The instance is already ready.
+ * @retval DRV8701_PENDING Wake-up accepted; completion requires drv8701_process().
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_BUSY The request was not accepted; retry when the conflicting operation is
+ *     complete.
+ * @retval DRV8701_ERROR_FAULT_ACTIVE The active fault or software latch prevents the operation.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre The driver is asleep or already ready and no fault latch prevents wake-up.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @see drv8701_sleep(), drv8701_process(), drv8701_recover()
  */
 drv8701_status_t drv8701_wake_up(drv8701_handle_t *handle);
-/** @brief Apply or request a drive command; reversal requires neutral guard.
- * @param handle Ready instance. @param direction Direction (half: forward only).
- * @param duty 0..10000; zero selects modulation inactive state.
- * @return OK, PENDING for reversal, or error. No motor-stopped guarantee.
+/**
+ * @brief Commands bridge drive in the specified direction.
+ *
+ * @details Applies the configured PWM mode and drive fraction. A direction reversal first enters a
+ *     non-driving electrical state and observes the configured reversal guard. A zero duty selects
+ *     the inactive state of the configured modulation.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ * @param[in] direction Requested direction. Half-bridge operation supports
+ *     DRV8701_DIRECTION_FORWARD only.
+ * @param[in] duty Normalized drive fraction in the inclusive range 0 to DRV8701_DUTY_MAX (0.01
+ *     percent per unit).
+ *
+ * @retval DRV8701_OK The requested output command was applied.
+ * @retval DRV8701_PENDING A guarded direction reversal was accepted.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_UNSUPPORTED The requested feature is unavailable in the selected variant,
+ *     topology, board, port, or build.
+ * @retval DRV8701_ERROR_BUSY The request was not accepted; retry when the conflicting operation is
+ *     complete.
+ * @retval DRV8701_ERROR_FAULT_ACTIVE The active fault or software latch prevents the operation.
+ * @retval DRV8701_ERROR_OUT_OF_RANGE The requested value exceeds a documented driver or board
+ *     limit.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre The driver must be READY with a supported PWM configuration.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @warning The reversal guard does not establish zero motor current or mechanical standstill. The
+ *     application must qualify the reversal for its load.
+ * @see drv8701_set_duty(), drv8701_brake(), drv8701_coast()
  */
 drv8701_status_t drv8701_drive (
     drv8701_handle_t *handle,
     drv8701_direction_t direction,
     uint16_t duty
 );
-/** @brief Apply low-side brake and cancel pending motion.
- * @param handle Ready instance. @return OK or error; not mechanical standstill.
+/**
+ * @brief Commands low-side electrical braking.
+ *
+ * @details Cancels pending motion and applies the variant-specific brake input combination. In full
+ *     bridge, the low-side MOSFETs short the motor terminals; in half bridge, the active low-side
+ *     MOSFET provides the corresponding decay path.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ *
+ * @retval DRV8701_OK The brake command was applied.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_FAULT_ACTIVE The active fault or software latch prevents the operation.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre The driver must be READY.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @warning Brake is an electrical output command, not a guarantee of mechanical standstill.
+ * @see drv8701_coast(), drv8701_sleep()
  */
 drv8701_status_t drv8701_brake(drv8701_handle_t *handle);
-/** @brief Apply awake high-Z (P only), cancel pending motion.
- * @param handle Ready instance. @return OK or UNSUPPORTED on E, or other error.
+/**
+ * @brief Commands the awake high-impedance output state.
+ *
+ * @details Cancels pending motion and selects the coast input combination on DRV8701P. DRV8701E
+ *     does not support independent awake coast; the function must not substitute sleep or brake.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ *
+ * @retval DRV8701_OK The coast command was applied.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_UNSUPPORTED The requested feature is unavailable in the selected variant,
+ *     topology, board, port, or build.
+ * @retval DRV8701_ERROR_FAULT_ACTIVE The active fault or software latch prevents the operation.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre The driver must be READY.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @see drv8701_brake(), drv8701_sleep()
  */
 drv8701_status_t drv8701_coast(drv8701_handle_t *handle);
-/** @brief Change duty of existing drive target, respecting reversal/fault rules.
- * @param handle Ready instance. @param duty Normalized 0..10000.
- * @return OK, PENDING or error; no implicit start from brake/coast.
+/**
+ * @brief Updates the drive fraction of an existing motion command.
+ *
+ * @details Updates the active or accepted pending drive command without selecting a new direction.
+ *     A zero value selects the configured inactive PWM state. It does not implicitly start motion
+ *     after an explicit brake or coast command.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ * @param[in] duty Normalized drive fraction, 0 to DRV8701_DUTY_MAX inclusive.
+ *
+ * @retval DRV8701_OK The duty update was applied.
+ * @retval DRV8701_PENDING The duty update belongs to an accepted guarded transition.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_BUSY The request was not accepted; retry when the conflicting operation is
+ *     complete.
+ * @retval DRV8701_ERROR_FAULT_ACTIVE The active fault or software latch prevents the operation.
+ * @retval DRV8701_ERROR_OUT_OF_RANGE The requested value exceeds a documented driver or board
+ *     limit.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre An eligible drive command must exist.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @see drv8701_drive(), drv8701_set_pwm_mode()
  */
 drv8701_status_t drv8701_set_duty(drv8701_handle_t *handle, uint16_t duty);
-/** @brief Change PWM frequency only while no drive target is active.
- * @param handle Instance. @param frequency_hz Board-qualified frequency.
- * @return OK or error.
+/**
+ * @brief Changes the configured PWM frequency.
+ *
+ * @details Validates the requested frequency against the IC limit and board/port limits. The change
+ *     is permitted only without an active drive target, so it cannot introduce an unqualified
+ *     frequency transition during motion.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ * @param[in] frequency_hz Requested frequency in hertz, within the port's inclusive minimum and
+ *     maximum and no greater than DRV8701_PWM_MAX_HZ.
+ *
+ * @retval DRV8701_OK The frequency setting was updated.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_OUT_OF_RANGE The requested value exceeds a documented driver or board
+ *     limit.
+ * @retval DRV8701_ERROR_UNSUPPORTED The requested feature is unavailable in the selected variant,
+ *     topology, board, port, or build.
+ * @retval DRV8701_ERROR_FAULT_ACTIVE The active fault or software latch prevents the operation.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @see drv8701_set_pwm_mode(), drv8701_get_snapshot()
  */
 drv8701_status_t drv8701_set_pwm_frequency(drv8701_handle_t *handle, uint32_t frequency_hz);
-/** @brief Change PWM modulation only while no drive target is active.
- * @param handle Instance. @param mode Requested modulation.
- * @return OK or UNSUPPORTED, or other error.
+/**
+ * @brief Selects the behavior of the inactive PWM interval.
+ *
+ * @details Selects drive-brake or drive-coast. The latter is available only on DRV8701P with
+ *     suitable port outputs. The core never substitutes a different modulation when the requested
+ *     mode is unsupported.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ * @param[in] mode Requested modulation from drv8701_pwm_mode_t.
+ *
+ * @retval DRV8701_OK The modulation setting was updated.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_UNSUPPORTED The requested feature is unavailable in the selected variant,
+ *     topology, board, port, or build.
+ * @retval DRV8701_ERROR_FAULT_ACTIVE The active fault or software latch prevents the operation.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre No active drive target.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @see drv8701_set_pwm_frequency(), drv8701_drive()
  */
 drv8701_status_t drv8701_set_pwm_mode(drv8701_handle_t *handle, drv8701_pwm_mode_t mode);
-/** @brief Set nominal chopping current using board calibration (not current servo).
- * @param handle Ready, non-driving instance. @param current_ma Target in mA.
- * @return OK, BUSY, UNSUPPORTED or error; rejects out-of-range target.
+/**
+ * @brief Sets the nominal hardware current-chopping threshold.
+ *
+ * @details Converts the requested current magnitude to a VREF target using the configured shunt
+ *     resistance, amplifier gain and offset. This adjusts the internal chopping threshold; it is
+ *     not a closed-loop current controller or a guarantee of peak-current accuracy.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ * @param[in] current_ma Requested chopping threshold in milliamperes; must satisfy the configured
+ *     current and VREF limits.
+ *
+ * @retval DRV8701_OK The corresponding VREF target was applied and confirmed by the port.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_UNSUPPORTED The requested feature is unavailable in the selected variant,
+ *     topology, board, port, or build.
+ * @retval DRV8701_ERROR_BUSY The request was not accepted; retry when the conflicting operation is
+ *     complete.
+ * @retval DRV8701_ERROR_FAULT_ACTIVE The active fault or software latch prevents the operation.
+ * @retval DRV8701_ERROR_OUT_OF_RANGE The requested value exceeds a documented driver or board
+ *     limit.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre Driver READY, no active drive target, valid calibration and adjustable VREF.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @see drv8701_set_vref(), drv8701_current_config_t
  */
 drv8701_status_t drv8701_set_current_limit(drv8701_handle_t *handle, uint32_t current_ma);
-/** @brief Set adjustable VREF within recommended and board limits.
- * @param handle Ready, non-driving instance. @param voltage_uv Target in uV.
- * @return OK, BUSY, UNSUPPORTED or error. Fixed VREF cannot be changed.
+/**
+ * @brief Sets the voltage applied to the VREF pin.
+ *
+ * @details Requests a board-qualified analog voltage. Fixed-reference boards cannot change VREF
+ *     through software. A port reporting BUSY has not changed the output; the caller may retry
+ *     without blocking.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ * @param[in] voltage_uv Requested VREF pin voltage in microvolts, within the configured limits and
+ *     the supported recommended range.
+ *
+ * @retval DRV8701_OK The port confirmed the stable requested voltage.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_UNSUPPORTED The requested feature is unavailable in the selected variant,
+ *     topology, board, port, or build.
+ * @retval DRV8701_ERROR_BUSY The request was not accepted; retry when the conflicting operation is
+ *     complete.
+ * @retval DRV8701_ERROR_FAULT_ACTIVE The active fault or software latch prevents the operation.
+ * @retval DRV8701_ERROR_OUT_OF_RANGE The requested value exceeds a documented driver or board
+ *     limit.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre Driver READY, no active drive target and adjustable VREF.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @warning The board must enforce actual AVDD and analog pin limits; a software target is not
+ *     voltage feedback.
+ * @see drv8701_set_current_limit(), drv8701_current_config_t
  */
 drv8701_status_t drv8701_set_vref(drv8701_handle_t *handle, uint32_t voltage_uv);
-/** @brief Set one board-approved OCP-enabled IDRIVE level.
- * @param handle Ready, non-driving instance. @param idrive Requested level.
- * @return OK, BUSY, UNSUPPORTED or error. Never disables high-side OCP.
+/**
+ * @brief Selects a board-approved gate-drive strength.
+ *
+ * @details Requests an external IDRIVE actuator to select one of the supported normal source/sink
+ *     current levels. The function cannot select the high-side VDS-monitor-disabled strap
+ *     configuration.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ * @param[in] idrive Approved level from drv8701_idrive_t, enabled by the configured allowed-level
+ *     mask.
+ *
+ * @retval DRV8701_OK The port confirmed the requested gate-drive setting.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_UNSUPPORTED The requested feature is unavailable in the selected variant,
+ *     topology, board, port, or build.
+ * @retval DRV8701_ERROR_BUSY The request was not accepted; retry when the conflicting operation is
+ *     complete.
+ * @retval DRV8701_ERROR_FAULT_ACTIVE The active fault or software latch prevents the operation.
+ * @retval DRV8701_ERROR_OUT_OF_RANGE The requested value exceeds a documented driver or board
+ *     limit.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre Driver READY, no active drive target and adjustable IDRIVE with high-side monitoring
+ *     enabled.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @see drv8701_gate_config_t, drv8701_idrive_t
  */
 drv8701_status_t drv8701_set_idrive(drv8701_handle_t *handle, drv8701_idrive_t idrive);
-/** @brief Request one asynchronous SO acquisition; at most one in flight.
- * @param handle Ready instance. @return PENDING, BUSY, UNSUPPORTED or error.
+/**
+ * @brief Starts one asynchronous SO acquisition.
+ *
+ * @details Requests a port ADC conversion with a request token. The result is captured by
+ *     drv8701_on_adc() and consumed by drv8701_process(). At most one request can be outstanding,
+ *     and acquisition is subject to the configured timeout.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ *
+ * @retval DRV8701_PENDING The port accepted the acquisition request.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_UNSUPPORTED The requested feature is unavailable in the selected variant,
+ *     topology, board, port, or build.
+ * @retval DRV8701_ERROR_BUSY The request was not accepted; retry when the conflicting operation is
+ *     complete.
+ * @retval DRV8701_ERROR_FAULT_ACTIVE The active fault or software latch prevents the operation.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre Driver READY and asynchronous SO acquisition supported.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @see drv8701_on_adc(), drv8701_get_current(), drv8701_process()
  */
 drv8701_status_t drv8701_request_current(drv8701_handle_t *handle);
-/** @brief Copy latest processed sample without triggering ADC.
- * @param handle Instance. @param sample Output record.
- * @return OK (inspect valid/saturated), NO_DATA, UNSUPPORTED or error.
+/**
+ * @brief Copies the latest processed current-sense sample.
+ *
+ * @details This function neither starts nor waits for an ADC conversion. The returned record
+ *     contains SO voltage, acquisition timestamp and a current-magnitude estimate. Check valid and
+ *     saturated before using the estimate; a successful copy is not proof of a valid current
+ *     measurement.
+ *
+ * @param[in] handle Pointer to the initialized driver instance.
+ * @param[out] sample Destination for the most recently processed sample.
+ *
+ * @retval DRV8701_OK A sample record was copied; inspect its validity flags.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_UNSUPPORTED The requested feature is unavailable in the selected variant,
+ *     topology, board, port, or build.
+ * @retval DRV8701_ERROR_NO_DATA No sample record is available.
+ *
+ * @note Execution context: serialized owner or driver callback; not ISR-safe.
+ * @see drv8701_request_current(), drv8701_current_sample_t
  */
 drv8701_status_t drv8701_get_current (
     const drv8701_handle_t *handle,
     drv8701_current_sample_t *sample
 );
-/** @brief Copy synchronized fault state; latch is independent of callback delivery.
- * @param handle Instance. @param fault Output record. @return OK or error.
+/**
+ * @brief Copies the synchronized fault information.
+ *
+ * @details Reports the last meaningful normalized nFAULT observation and the independent software
+ *     latch, including the observed assertion count and inhibit failure status. This does not clear
+ *     a fault. The aggregated nFAULT pin cannot identify a specific hardware fault cause.
+ *
+ * @param[in] handle Pointer to the initialized driver instance.
+ * @param[out] fault Destination for the fault information; inspect input_known before interpreting
+ *     active.
+ *
+ * @retval DRV8701_OK The fault information was copied.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ *
+ * @note Execution context: serialized owner or driver callback; not ISR-safe.
+ * @see drv8701_on_fault(), drv8701_recover(), drv8701_fault_info_t
  */
 drv8701_status_t drv8701_get_fault(const drv8701_handle_t *handle, drv8701_fault_info_t *fault);
-/** @brief Explicitly recover by guarded sleep/wake and fault verification.
- * @param handle Faulted instance. @return PENDING or error.
- * @warning Clears latch only after healthy wake; fresh drive command required.
+/**
+ * @brief Requests explicit recovery from a latched fault.
+ *
+ * @details Performs the guarded sleep/wake recovery sequence with fault verification. The latch is
+ *     cleared only after successful recovery; any previous motion command remains invalid. The
+ *     configured timeout bounds the recovery attempt.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ *
+ * @retval DRV8701_PENDING Recovery accepted; completion requires drv8701_process().
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_BUSY The request was not accepted; retry when the conflicting operation is
+ *     complete.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre The instance is in the recoverable FAULT state.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @warning A new explicit drive command is required after successful recovery. An ERROR state
+ *     requires deinitialization and reinitialization.
+ * @see drv8701_process(), drv8701_get_fault(), drv8701_drive()
  */
 drv8701_status_t drv8701_recover(drv8701_handle_t *handle);
-/** @brief Copy coherent state; commanded values are not physical feedback.
- * @param handle Instance. @param snapshot Output record. @return OK or error.
+/**
+ * @brief Copies the current coherent software-state snapshot.
+ *
+ * @details Reports lifecycle, commanded bridge output, PWM settings, analog targets and available
+ *     diagnostics. It does not measure actual MOSFET state, motor motion, or applied analog
+ *     voltages.
+ *
+ * @param[in] handle Pointer to the initialized driver instance.
+ * @param[out] snapshot Destination for the synchronized software-state record.
+ *
+ * @retval DRV8701_OK The snapshot was copied.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ *
+ * @note Execution context: serialized owner or driver callback; not ISR-safe.
+ * @see drv8701_snapshot_t, drv8701_get_fault()
  */
 drv8701_status_t drv8701_get_snapshot (
     const drv8701_handle_t *handle,
     drv8701_snapshot_t *snapshot
 );
-/** @brief Return effective board/chip/build capability mask.
- * @param handle Instance. @return Mask, or zero if invalid/uninitialized.
+/**
+ * @brief Returns the effective capability mask of an instance.
+ *
+ * @details The result represents the supported intersection of hardware variant, topology,
+ *     board/port capabilities and compile-time features.
+ *
+ * @param[in] handle Pointer to the initialized driver instance.
+ *
+ * @return Bitwise combination of DRV8701_CAP_* flags; zero if the handle is invalid or
+ *     uninitialized.
+ *
+ * @note Execution context: serialized owner or driver callback; not ISR-safe.
+ * @see drv8701_port_t, drv8701_config.h
  */
 uint32_t drv8701_get_capabilities(const drv8701_handle_t *handle);
-/** @brief Advance bounded state transitions and deliver coalesced callbacks.
- * @param handle Instance. @param now_us Actual monotonic time in port timebase.
- * @return OK, PENDING or error. No FIFO drain or wait.
+/**
+ * @brief Advances the non-blocking driver state machine.
+ *
+ * @details Consumes coalesced ISR notifications, services due deadlines, advances guarded
+ *     transitions and emits optional callbacks. Processing is bounded; there is no internal event
+ *     queue, dispatcher or timer scheduler. The application decides when to call this function.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ * @param[in] now_us Current monotonic timestamp in microseconds, from the same modulo-2^32 timebase
+ *     used by the port.
+ *
+ * @retval DRV8701_OK The current processing pass completed without a pending operation.
+ * @retval DRV8701_PENDING An accepted operation or additional processing remains outstanding.
+ * @retval DRV8701_ERROR_INVALID_ARG A required pointer is NULL or an argument is invalid.
+ * @retval DRV8701_ERROR_NOT_INITIALIZED The instance has not been initialized.
+ * @retval DRV8701_ERROR_INVALID_STATE The current lifecycle or bridge state does not permit this
+ *     operation.
+ * @retval DRV8701_ERROR_TIMEOUT A monitored asynchronous operation exceeded its deadline.
+ * @retval DRV8701_ERROR_FAULT_ACTIVE The active fault or software latch prevents the operation.
+ * @retval DRV8701_ERROR_PORT A required port operation failed.
+ *
+ * @pre The timebase is monotonic modulo 2^32; relative intervals and service gaps must remain
+ *     within the documented half-range.
+ * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @warning This function does not replace the immediate fault-inhibit path. The integrator must
+ *     provide service fallback if scheduling notifications are lost.
+ * @see drv8701_has_pending(), drv8701_next_deadline()
  */
 drv8701_status_t drv8701_process(drv8701_handle_t *handle, drv8701_time_t now_us);
-/** @brief Query immediate work, including overdue deadline using port clock.
- * @param handle Instance. @return True if service is due; false if invalid/idle.
+/**
+ * @brief Reports whether immediate driver service is required.
+ *
+ * @details Examines pending work and due deadlines using the port's monotonic timebase. A future
+ *     deadline alone does not imply that work is immediately due.
+ *
+ * @param[in] handle Pointer to the initialized driver instance.
+ *
+ * @retval true Immediate processing is required.
+ * @retval false No immediate work is due, or the instance is invalid or uninitialized.
+ *
+ * @note Execution context: serialized owner or driver callback; not ISR-safe.
+ * @see drv8701_process(), drv8701_next_deadline()
  */
 bool drv8701_has_pending(const drv8701_handle_t *handle);
-/** @brief Get earliest active deadline in the modulo-32-bit timebase.
- * @param handle Instance. @param deadline_us Output timestamp.
- * @return True if a deadline exists; false leaves output unchanged.
+/**
+ * @brief Retrieves the earliest outstanding time-based deadline.
+ *
+ * @details Returns the earliest active lifecycle, reversal, recovery or ADC deadline using
+ *     wraparound-aware ordering. The application may use this timestamp to configure its own
+ *     one-shot timer.
+ *
+ * @param[in] handle Pointer to the initialized driver instance.
+ * @param[out] deadline_us Destination for the absolute modulo-2^32 timestamp in microseconds.
+ *
+ * @retval true A deadline exists and the destination was written.
+ * @retval false No deadline exists or an argument is invalid; the destination is unchanged.
+ *
+ * @note Execution context: serialized owner or driver callback; not ISR-safe.
+ * @see drv8701_process(), drv8701_has_pending()
  */
 bool drv8701_next_deadline(const drv8701_handle_t *handle, drv8701_time_t *deadline_us);
-/** @brief ISR-safe normalized nFAULT edge notification and immediate fault inhibit.
- * @param handle Instance. @param active True for asserted nFAULT.
- * @param timestamp_us Observation time. No callback executed here.
- * @warning Only arm after init ownership; quiesce before deinit. Sleep pin
- * indications are not interpreted as healthy recovery. Assertion during wake
- * inhibits motion; port must handle genuine fault versus power-state behavior.
+/**
+ * @brief Reports a normalized nFAULT observation to the driver.
+ *
+ * @details Captures the observation and, on a meaningful assertion, latches the fault independently
+ *     of notification delivery and invokes the dominant emergency inhibit. Release does not clear
+ *     the software latch. The owner processes deferred state and callbacks later.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ * @param[in] active True for asserted nFAULT (physical low); false for deasserted nFAULT.
+ * @param[in] timestamp_us Observation timestamp in the shared monotonic microsecond timebase.
+ *
+ * @pre Port ownership and fault notification sources are valid. Quiesce the source before releasing
+ *     the instance.
+ * @note Execution context: ISR or serialized owner. No application callback runs here.
+ * @warning Sleep-state pin indications must not be interpreted as successful recovery. The board
+ *     must distinguish power-state effects from genuine faults and implement a dominant inhibit.
+ * @see drv8701_get_fault(), drv8701_recover(), drv8701_port_ops_t
  */
 void drv8701_on_fault(drv8701_handle_t *handle, bool active, drv8701_time_t timestamp_us);
-/** @brief ISR-safe SNSOUT notification; latest state wins, edges may coalesce.
- * @param handle Instance. @param active True for asserted SNSOUT.
- * @param timestamp_us Observation time. No application callback.
+/**
+ * @brief Reports a normalized SNSOUT observation.
+ *
+ * @details Captures the latest observed chopping indication and marks deferred work. Rapid
+ *     transitions may coalesce; this is not a lossless edge counter and does not indicate an nFAULT
+ *     condition.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ * @param[in] active True for asserted SNSOUT (physical low); false for deasserted.
+ * @param[in] timestamp_us Observation timestamp in the shared monotonic microsecond timebase.
+ *
+ * @pre Port ownership and SNSOUT notification sources are valid.
+ * @note Execution context: ISR or serialized owner. No application callback runs here.
+ * @see drv8701_process(), drv8701_get_snapshot()
  */
 void drv8701_on_snsout(drv8701_handle_t *handle, bool active, drv8701_time_t timestamp_us);
-/** @brief ISR-safe ADC completion; copies sample; stale request tokens discarded.
- * @param handle Instance. @param sample Borrowed until return.
- * @note Disabled feature is a no-op; no application callback in ISR.
+/**
+ * @brief Reports completion of a requested SO acquisition.
+ *
+ * @details Copies the supplied sample into the synchronized latest-result mailbox. A stale or
+ *     unrelated request token must not complete the current request. A build without current-sense
+ *     support ignores this notification.
+ *
+ * @param[in,out] handle Pointer to the initialized driver instance.
+ * @param[in] sample Pointer to the acquisition record; borrowed only until the function returns.
+ *
+ * @pre The acquisition producer is associated with this initialized instance; quiesce it before
+ *     deinitialization.
+ * @note Execution context: ISR or serialized owner. No application callback runs here.
+ * @see drv8701_request_current(), drv8701_get_current(), drv8701_adc_sample_t
  */
 void drv8701_on_adc(drv8701_handle_t *handle, const drv8701_adc_sample_t *sample);
 #endif

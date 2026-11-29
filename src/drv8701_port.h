@@ -1,8 +1,15 @@
-/** @file drv8701_port.h
- * @brief Platform contract; no MCU or scheduler dependencies.
- * @details All operations are bounded and non-blocking. Normal operations run
- * in the owner context. Only force_disable, critical_enter/exit and notify_work
- * may be invoked in an ISR; these must be IRQ-safe and non-blocking.
+/**
+ * @file drv8701_port.h
+ * @brief MCU-independent hardware adaptation contract.
+ *
+ * @details Defines physical output requests, capability flags, ADC results and callbacks supplied
+ *     by the board integration. The core does not access MCU registers or scheduler APIs directly.
+ *
+ * @note All port operations are bounded and non-blocking. Except where explicitly marked ISR-safe,
+ *     operations execute in the serialized owner context.
+ * @warning force_disable, critical_enter, critical_exit and notify_work must be safe when called in
+ *     an ISR.
+ * @see drv8701.h, drv8701_port_ops_t
  */
 #ifndef DRV8701_PORT_H
 #define DRV8701_PORT_H
@@ -52,16 +59,24 @@ typedef struct {
     bool saturated; /**< ADC or analog measurement saturated. */
 } drv8701_adc_sample_t;
 
-/** @brief Board/port capabilities, intersected with compiled and chip features. */
-#define DRV8701_CAP_FAULT_INPUT UINT32_C(0x01) /**< Independent nFAULT input. */
-#define DRV8701_CAP_SNSOUT_INPUT UINT32_C(0x02) /**< SNSOUT input. */
-#define DRV8701_CAP_CURRENT_SENSE UINT32_C(0x04) /**< Asynchronous SO acquisition. */
-#define DRV8701_CAP_VREF_CONTROL UINT32_C(0x08) /**< Adjustable VREF. */
-#define DRV8701_CAP_IDRIVE_CONTROL UINT32_C(0x10) /**< Adjustable IDRIVE. */
-#define DRV8701_CAP_DUAL_PWM UINT32_C(0x20) /**< Both control pins support PWM. */
-#define DRV8701_CAP_SYNC_ADC UINT32_C(0x40) /**< Valid-window ADC triggering. */
-#define DRV8701_CAP_PWM_PIN1 UINT32_C(0x80) /**< PH/IN1 can carry PWM. */
-#define DRV8701_CAP_PWM_PIN2 UINT32_C(0x100) /**< EN/IN2 can carry PWM. */
+/** @brief Independent nFAULT input. */
+#define DRV8701_CAP_FAULT_INPUT UINT32_C(0x01)
+/** @brief SNSOUT input. */
+#define DRV8701_CAP_SNSOUT_INPUT UINT32_C(0x02)
+/** @brief Asynchronous SO acquisition. */
+#define DRV8701_CAP_CURRENT_SENSE UINT32_C(0x04)
+/** @brief Adjustable VREF. */
+#define DRV8701_CAP_VREF_CONTROL UINT32_C(0x08)
+/** @brief Adjustable IDRIVE. */
+#define DRV8701_CAP_IDRIVE_CONTROL UINT32_C(0x10)
+/** @brief Both control pins support PWM. */
+#define DRV8701_CAP_DUAL_PWM UINT32_C(0x20)
+/** @brief Valid-window ADC triggering. */
+#define DRV8701_CAP_SYNC_ADC UINT32_C(0x40)
+/** @brief PH/IN1 can carry PWM. */
+#define DRV8701_CAP_PWM_PIN1 UINT32_C(0x80)
+/** @brief EN/IN2 can carry PWM. */
+#define DRV8701_CAP_PWM_PIN2 UINT32_C(0x100)
 
 /** @brief Platform-specific IRQ state; restore exactly the saved state. */
 typedef uintptr_t drv8701_critical_token_t;
@@ -71,76 +86,251 @@ typedef uintptr_t drv8701_critical_token_t;
  * where explicitly documented. No operation may wait for peripherals.
  */
 typedef struct {
-    /** @brief Claim resources and establish nSLEEP low plus safe pin levels.
-     * @param context Board context. @return OK or ERROR.
+    /**
+     * @brief Claims the hardware resources for one instance.
+     *
+     * @details Establishes safe control pin levels and nSLEEP low before enabling notification
+     *     sources. The board is responsible for safe levels during reset and before initialization.
+     *
+     * @param[in,out] context Board-owned context supplied by drv8701_port_t.
+     *
+     * @retval DRV8701_PORT_OK Resources claimed and safe levels established.
+     * @retval DRV8701_PORT_ERROR The requested hardware operation failed.
+     *
+     * @note Execution context: serialized owner only. The operation must be bounded and
+     *     non-blocking.
      */
     drv8701_port_status_t (*init)(void *context);
-    /** @brief Release resources; keep nSLEEP low and motion inhibited.
-     * @param context Board context. @return OK or ERROR.
+    /**
+     * @brief Releases the hardware resources for one instance.
+     *
+     * @details Preserves the motion inhibit and nSLEEP low. Quiesces all interrupt and ADC
+     *     completion producers associated with this instance before reporting success.
+     *
+     * @param[in,out] context Board-owned context supplied by drv8701_port_t.
+     *
+     * @retval DRV8701_PORT_OK All associated resources released and notification sources quiesced.
+     * @retval DRV8701_PORT_ERROR The requested hardware operation failed.
+     *
+     * @note Execution context: serialized owner only. The operation must be bounded and
+     *     non-blocking.
      */
     drv8701_port_status_t (*deinit)(void *context);
-    /** @brief Drive nSLEEP; high means awake request.
-     * @param context Board context. @param awake Logical nSLEEP level.
-     * @return OK after physical write, or ERROR.
+    /**
+     * @brief Writes the physical nSLEEP control level.
+     *
+     * @details Changes only the requested sleep control state; hardware settling is handled by the
+     *     core. A true request releases the dominant inhibit only as part of an authorized and
+     *     synchronized wake or recovery sequence.
+     *
+     * @param[in,out] context Board-owned context supplied by drv8701_port_t.
+     * @param[in] awake True drives nSLEEP high; false drives nSLEEP low.
+     *
+     * @retval DRV8701_PORT_OK The physical control write completed.
+     * @retval DRV8701_PORT_ERROR The requested hardware operation failed.
+     *
+     * @note Execution context: serialized owner only. The operation must be bounded and
+     *     non-blocking.
+     * @warning Do not permit a racing write to override an active fault inhibit.
      */
     drv8701_port_status_t (*set_sleep)(void *context, bool awake);
-    /** @brief Apply both control pins coherently; reject unsupported waveforms.
-     * @param context Board context. @param output Borrowed physical request.
-     * @return OK when applied, or ERROR. No deferred completion.
-     * @warning No unintended drive pulse or invalid half-bridge combination.
+    /**
+     * @brief Applies a coherent control-pin and PWM configuration.
+     *
+     * @details Maps the physical pin modes, frequency and normalized duty to GPIO and timer
+     *     outputs. Rejects unrealizable combinations rather than substituting waveforms. The update
+     *     must avoid unintended drive pulses or forbidden half-bridge states.
+     *
+     * @param[in,out] context Board-owned context supplied by drv8701_port_t.
+     * @param[in] output Borrowed physical output request, valid until the operation returns.
+     *
+     * @retval DRV8701_PORT_OK The requested coherent output configuration was applied.
+     * @retval DRV8701_PORT_ERROR The requested hardware operation failed.
+     *
+     * @note Execution context: serialized owner only. The operation must be bounded and
+     *     non-blocking.
+     * @warning The emergency inhibit must dominate this operation even if an interrupt occurs
+     *     during an update.
      */
     drv8701_port_status_t (*apply_bridge)(void *context, const drv8701_bridge_output_t *output);
-    /** @brief IRQ-safe dominant inhibit: force nSLEEP low and prevent PWM re-enable.
-     * @param context Board context. @return OK or ERROR; failure is latched.
-     * @note Must dominate racing apply_bridge; set_sleep(true) releases inhibit
-     * only on explicit owner recovery after synchronized fault checks.
+    /**
+     * @brief Immediately establishes a dominant motion inhibit.
+     *
+     * @details Forces nSLEEP low and prevents a racing or subsequent PWM/control update from
+     *     enabling drive. The inhibit remains effective until an authorized synchronized wake or
+     *     recovery releases it.
+     *
+     * @param[in,out] context Board-owned context supplied by drv8701_port_t.
+     *
+     * @retval DRV8701_PORT_OK The dominant inhibit was established.
+     * @retval DRV8701_PORT_ERROR The requested hardware operation failed.
+     *
+     * @note Execution context: owner or ISR. The operation must be bounded and IRQ-safe.
+     * @warning This is the immediate software protection path. It must not depend on owner
+     *     scheduling, callbacks or event delivery.
      */
     drv8701_port_status_t (*force_disable)(void *context);
-    /** @brief Read active-low nFAULT, normalized to asserted=true.
-     * @param context Board context. @param active Output boolean.
-     * @return OK or ERROR. Required for default safety profile.
+    /**
+     * @brief Reads the normalized nFAULT input.
+     *
+     * @details Converts the active-low physical pin level to an asserted boolean. The core
+     *     interprets signal validity according to power state. This operation cannot identify the
+     *     underlying hardware fault category.
+     *
+     * @param[in] context Board-owned context supplied by drv8701_port_t.
+     * @param[out] active True when the physical nFAULT input is low; false otherwise.
+     *
+     * @retval DRV8701_PORT_OK The input level was read.
+     * @retval DRV8701_PORT_ERROR The requested hardware operation failed.
+     *
+     * @note Execution context: serialized owner only. The operation must be bounded and
+     *     non-blocking.
+     * @note Required unless the application explicitly allows unmonitored fault operation.
      */
     drv8701_port_status_t (*read_fault)(void *context, bool *active);
-    /** @brief Read SNSOUT, normalized to asserted=true.
-     * @param context Board context. @param active Output boolean.
-     * @return OK or ERROR. Optional.
+    /**
+     * @brief Reads the normalized SNSOUT input.
+     *
+     * @details Converts the active-low current-chopping indicator to an asserted boolean. SNSOUT is
+     *     not a fault code or a direct current measurement.
+     *
+     * @param[in] context Board-owned context supplied by drv8701_port_t.
+     * @param[out] active True when the physical SNSOUT input is low; false otherwise.
+     *
+     * @retval DRV8701_PORT_OK The input level was read.
+     * @retval DRV8701_PORT_ERROR The requested hardware operation failed.
+     *
+     * @note Execution context: serialized owner only. The operation must be bounded and
+     *     non-blocking.
+     * @note Optional; required when advertising DRV8701_CAP_SNSOUT_INPUT.
      */
     drv8701_port_status_t (*read_snsout)(void *context, bool *active);
-    /** @brief Start asynchronous SO capture for a unique token.
-     * @param context Board context. @param request_id Completion token.
-     * @return PENDING if accepted, BUSY without side effects, or ERROR.
+    /**
+     * @brief Starts an asynchronous acquisition of the SO voltage.
+     *
+     * @details Accepts a single acquisition token and configures the ADC trigger/conversion without
+     *     waiting. The completion source must report the same token and the actual acquisition
+     *     timestamp through drv8701_on_adc().
+     *
+     * @param[in,out] context Board-owned ADC and trigger context.
+     * @param[in] request_id Request token; copy unchanged into the completion record.
+     *
+     * @retval DRV8701_PORT_PENDING Acquisition accepted; a completion notification will follow.
+     * @retval DRV8701_PORT_BUSY Acquisition not accepted; no side effects.
+     * @retval DRV8701_PORT_ERROR The requested hardware operation failed.
+     *
+     * @note Execution context: serialized owner only. The operation must be bounded and
+     *     non-blocking.
+     * @note Optional; pair with cancel_adc when advertising DRV8701_CAP_CURRENT_SENSE.
      */
     drv8701_port_status_t (*start_adc)(void *context, uint32_t request_id);
-    /** @brief Cancel ADC and quiesce its completion source before returning OK.
-     * @param context Board context. @return OK or ERROR. Required with start_adc.
+    /**
+     * @brief Cancels the outstanding SO acquisition.
+     *
+     * @details Aborts or disarms the conversion and quiesces its completion source before returning
+     *     success. The operation may not busy-wait for ADC/DMA completion.
+     *
+     * @param[in,out] context Board-owned context supplied by drv8701_port_t.
+     *
+     * @retval DRV8701_PORT_OK Acquisition canceled or already inactive, and its completion source
+     *     quiesced.
+     * @retval DRV8701_PORT_ERROR The requested hardware operation failed.
+     *
+     * @note Execution context: serialized owner only. The operation must be bounded and
+     *     non-blocking.
+     * @note Required when start_adc is provided.
      */
     drv8701_port_status_t (*cancel_adc)(void *context);
-    /** @brief Set actual VREF pin voltage, respecting AVDD and sleep power state.
-     * @param context Board context. @param voltage_uv Pin voltage in microvolts.
-     * @return OK only once stable, BUSY without change, or ERROR.
+    /**
+     * @brief Applies a requested voltage to the VREF pin.
+     *
+     * @details Controls the external DAC or reference actuator. The board must respect actual AVDD,
+     *     analog input limits and the sleep-power state; a reported successful operation requires a
+     *     stable output.
+     *
+     * @param[in,out] context Board-owned context supplied by drv8701_port_t.
+     * @param[in] voltage_uv Requested VREF pin voltage in microvolts.
+     *
+     * @retval DRV8701_PORT_OK The requested stable voltage is applied.
+     * @retval DRV8701_PORT_BUSY The request was not accepted; output is unchanged.
+     * @retval DRV8701_PORT_ERROR The requested hardware operation failed.
+     *
+     * @note Execution context: serialized owner only. The operation must be bounded and
+     *     non-blocking.
+     * @note Optional; required when advertising DRV8701_CAP_VREF_CONTROL.
      */
     drv8701_port_status_t (*write_vref)(void *context, uint32_t voltage_uv);
-    /** @brief Set one of five OCP-enabled IDRIVE levels using external hardware.
-     * @param context Board context. @param level Approved drive strength.
-     * @return OK once stable, BUSY without change, or ERROR.
+    /**
+     * @brief Selects an approved IDRIVE hardware setting.
+     *
+     * @details Controls the external gate-strength selection circuit. Only the normal OCP-enabled
+     *     levels are accepted; the operation must not select the protection-disabled strap.
+     *
+     * @param[in,out] context Board-owned context supplied by drv8701_port_t.
+     * @param[in] level Requested gate-drive strength from drv8701_idrive_t.
+     *
+     * @retval DRV8701_PORT_OK The requested stable setting is applied.
+     * @retval DRV8701_PORT_BUSY The request was not accepted; output is unchanged.
+     * @retval DRV8701_PORT_ERROR The requested hardware operation failed.
+     *
+     * @note Execution context: serialized owner only. The operation must be bounded and
+     *     non-blocking.
+     * @note Optional; required when advertising DRV8701_CAP_IDRIVE_CONTROL.
      */
     drv8701_port_status_t (*write_idrive)(void *context, drv8701_idrive_t level);
-    /** @brief Read monotonic modulo-2^32 microsecond time.
-     * @param context Board context. @return Current counter value.
+    /**
+     * @brief Reads the shared monotonic microsecond counter.
+     *
+     * @details Returns a timestamp modulo 2^32. The source must not use adjustable wall-clock time;
+     *     all driver timestamps and deadlines use this same timebase.
+     *
+     * @param[in] context Board-owned context supplied by drv8701_port_t.
+     *
+     * @return Current timestamp in microseconds, modulo 2^32.
+     *
+     * @note Execution context: serialized owner only. The operation must be bounded and
+     *     non-blocking.
      */
     uint32_t (*get_time_us)(void *context);
-    /** @brief Hint owner that processing is needed, optionally from ISR.
-     * @param context Board context. May be NULL as an operation.
-     * @warning Must not call driver APIs or block; notification loss is handled
-     * by the integrator's service fallback.
+    /**
+     * @brief Notifies the owner that driver service may be required.
+     *
+     * @details Provides a scheduling hint only. The application may post a BEVH event, wake a task
+     *     or set its own flag. Notification loss must be covered by the integrator's fallback
+     *     service.
+     *
+     * @param[in,out] context Board-owned context supplied by drv8701_port_t.
+     *
+     * @note Execution context: owner or ISR. The operation must be bounded and IRQ-safe.
+     * @note Optional; the operation pointer may be NULL.
+     * @warning Do not call driver APIs or execute application callbacks from this operation.
      */
     void (*notify_work)(void *context);
-    /** @brief Exclude all driver notification producers and preserve IRQ state.
-     * @param context Board context. @return Token for paired exit.
+    /**
+     * @brief Enters a short driver-specific critical section.
+     *
+     * @details Excludes all relevant notification producers and saves the previous interrupt state.
+     *     The mechanism must be valid for the board's interrupt nesting and ownership model.
+     *
+     * @param[in,out] context Board-owned context supplied by drv8701_port_t.
+     *
+     * @return Opaque token containing the state needed by the paired critical_exit call.
+     *
+     * @note Execution context: owner or ISR. The operation must be bounded and IRQ-safe.
+     * @warning Do not use a blocking mutex on an ISR path.
      */
     drv8701_critical_token_t (*critical_enter)(void *context);
-    /** @brief Restore state saved by critical_enter, including nested use.
-     * @param context Board context. @param token Saved token.
+    /**
+     * @brief Leaves a driver-specific critical section.
+     *
+     * @details Restores the exact interrupt state saved by critical_enter. Correctly handles nested
+     *     critical sections without unconditionally enabling interrupts.
+     *
+     * @param[in,out] context Board-owned context supplied by drv8701_port_t.
+     * @param[in] token Token returned by the matching critical_enter call.
+     *
+     * @note Execution context: owner or ISR. The operation must be bounded and IRQ-safe.
+     * @pre A matching critical section is active.
      */
     void (*critical_exit)(void *context, drv8701_critical_token_t token);
 } drv8701_port_ops_t;
