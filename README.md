@@ -2,14 +2,14 @@
 
 [![Standard](https://img.shields.io/badge/C-C11-blue)](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)
 
-A portable, non-blocking, event-driven C11 driver for the Texas Instruments **DRV8701E** (PH/EN) and **DRV8701P** (IN1/IN2) external-MOSFET brushed-DC motor gate drivers.
+A portable, non-blocking, event-driven-ready, scheduler-independent C11 driver for the Texas Instruments **DRV8701E** (PH/EN) and **DRV8701P** (IN1/IN2) external-MOSFET brushed-DC motor gate drivers.
 
-> **Status:** Architecture specification / planned API. No implementation or hardware validation yet.
+> **Status:** Header contract published; implementation pending. No implementation or hardware validation yet.
 
 ## Goals
 
 - One common public API with variant-specific control encoding.
-- Non-blocking commands, wake-up/recovery state machine and deferred event delivery.
+- Non-blocking commands, wake-up/recovery state machine and optional coalesced callbacks.
 - No dynamic allocation, blocking delays, background threads or mandatory polling at a fixed frequency.
 - Hardware abstraction independent of STM32 HAL, RTOS or a specific timer peripheral.
 - Multiple independent device instances.
@@ -30,9 +30,9 @@ The IC controls **four external N-channel MOSFETs** (full H-bridge). It is not i
 | Coast, high impedance | Not supported while awake | 0, 0 |
 | Sleep | nSLEEP = 0 | nSLEEP = 0 |
 
-Source: TI datasheet, section 7.3.1, Tables 1 and 2. The mapping assumes **full H-bridge mode**; half-bridge operation uses different truth tables and is out of initial scope.
+Source: TI datasheet, section 7.3.1, Tables 1 and 2. Full bridge is shown above. Half bridge is also supported: E holds PH low (EN=1 drive, EN=0 brake); P uses 01 drive, 11 brake, 00 coast, and forbids 10. Follow TI section 7.3.2 for physical SH2 wiring.
 
-**Do not silently translate `Coast` into `Sleep` or `Brake`.** `Sleep` additionally disables internal regulators and requires wake-up sequencing. A request for unsupported awake Coast on E returns `DRV8701_STATUS_UNSUPPORTED`.
+**Do not silently translate `Coast` into `Sleep` or `Brake`.** `Sleep` additionally disables internal regulators and requires wake-up sequencing. A request for unsupported awake Coast on E returns `DRV8701_ERROR_UNSUPPORTED`.
 
 ## Architecture
 
@@ -41,7 +41,7 @@ Application
   | commands + callback events
 DRV8701 Public API
   | validation, target state, fault policy
-DRV8701 Event-driven State Machine
+DRV8701 Non-blocking State Machine
   | variant-specific bridge encoding
 DRV8701 Port Interface (user-implemented)
   | GPIO + PWM + clock/timer + optional ADC/DAC
@@ -55,6 +55,7 @@ Repository layout (planned source files):
 ```text
 src/drv8701.h              Public types, commands and callbacks
 src/drv8701_port.h         MCU-agnostic port contract
+src/drv8701_config.h       Build-wide feature configuration
 src/drv8701.c              Common state machine and variant encoding
 ports/stm32/               Optional STM32 example integration
 examples/                  Bare-metal and RTOS use cases
@@ -63,37 +64,21 @@ docs/ARCHITECTURE.md       Behavioral specification
 docs/CODING_GUIDELINES.md  Mandatory C11 / Doxygen conventions
 ```
 
-All core C source and header files reside together in `src/`; no separate `include/` directory is used. All tests, mocks and fixtures belong under `tests/`. Directories are initialized with `.gitkeep`; the listed core source files are planned, not implemented yet.
+All core C source and header files reside together in `src/`; no separate `include/` directory is used. All tests, mocks and fixtures belong under `tests/`. Directories are initialized with `.gitkeep`; the three headers exist; the C implementation is planned.
 
-## Non-blocking and event-driven contract
+## Non-blocking, scheduler-independent contract
 
-- Public commands validate inputs, update requested state and return immediately. They **must not wait** for wake-up, PWM periods, ADC conversions, fault recovery or motor deceleration.
-- `drv8701_process(handle, now_us)` advances only pending transitions and drains deferred input events with **bounded work**. The application invokes it on startup, after events, and on scheduled deadlines. It is *not* a busy-loop requirement.
-- `drv8701_next_deadline(handle, &deadline_us)` lets the application arm a one-shot timer; `drv8701_on_timer(handle, now_us)` can be used to signal expiration. A platform tick is allowed, but not required.
-- GPIO interrupts and ADC DMA completions call dedicated lightweight notification functions, which only capture inputs or enqueue flags. **Callbacks are delivered from `drv8701_process()`**, never from inside the interrupt handler.
-- Callback dispatch is synchronous, bounded and non-reentrant. The default v1 policy prohibits calling driver commands from inside driver callbacks; applications should queue their own work. This restriction should be documented in the public header.
-- Process/command access is single-owner, unless the integrating application serializes access. ISR notifications require a port-defined critical-section/atomic strategy, not `volatile` alone.
-- The timebase is a monotonic counter, not RTC wall time. Handle wraparound using signed-difference arithmetic with explicitly bounded intervals (or a 64-bit monotonic timebase where available).
-- On queue overflow, latch an error and enter the configured safe state. No critical fault may be silently discarded.
-
-### Planned events
-
-| Event | Meaning |
-| --- | --- |
-| `DRV8701_EVENT_READY` | Wake-up settling interval completed; outputs can be commanded |
-| `DRV8701_EVENT_STATE_CHANGED` | Driver's *commanded* bridge state changed (not measured shaft movement) |
-| `DRV8701_EVENT_FAULT_ASSERTED` | nFAULT input became active |
-| `DRV8701_EVENT_FAULT_RELEASED` | nFAULT input became inactive; **not** an automatic permission to resume motion |
-| `DRV8701_EVENT_CURRENT_LIMIT` | SNSOUT asserted; current chopping/limiting indication |
-| `DRV8701_EVENT_CURRENT_SAMPLE` | An optional ADC current sample became available |
-| `DRV8701_EVENT_RECOVERY_REQUIRED` | Fault policy requires explicit application acknowledgement |
-| `DRV8701_EVENT_ERROR` | Port operation, timing or queue error |
-
-Fault subtype must not be inferred from nFAULT alone. It indicates multiple hardware conditions; distinguishing them requires supplementary evidence and possibly external measurements.
+- No internal FIFO, event dispatcher, timer manager or BEVH/RTOS dependency.
+- The owner invokes `drv8701_process(handle, now_us)` periodically or after external events/deadlines. It checks elapsed monotonic microseconds, never merely trusts a timer event.
+- `drv8701_has_pending()` reports immediate work; `drv8701_next_deadline()` exposes the earliest deadline for external scheduling. Lost notification fallback is the application's responsibility.
+- ISR notifications capture coalesced flags/latest samples; nFAULT immediately invokes an independent dominant inhibit path. Optional callback runs only in process, not ISR. Notifications are not a lossless history.
+- Single owner; port critical sections protect ISR shared data. No mutating calls or process from callbacks. Callback event pointers are borrowed.
+- Feature macros may compile optional implementations out; public signatures stay available and return UNSUPPORTED when applicable.
+- Time is unsigned modulo 2^32 microseconds, with relative intervals <= 2^31-1 us and bounded service latency.
 
 ## Wake-up and fault policy
 
-1. Initialization configures inputs and safe output states **before** asserting nSLEEP.
+1. Initialization holds nSLEEP low and enters SLEEPING until its guard elapses.
 2. A wake request sets nSLEEP high and starts a *non-blocking* wait; the datasheet lists a **maximum 1 ms wake-up time**. A configurable safety margin may be introduced and validated by hardware testing.
 3. No forward/reverse command is applied until wake-up completes, nFAULT is checked and the requested state is valid.
 4. nFAULT assertion immediately requests a safe MCU-side output state; hardware protection remains the primary fast path. The library latches an application fault state independent of the IC's automatic retry behavior.
@@ -109,16 +94,16 @@ Fault subtype must not be inferred from nFAULT alone. It indicates multiple hard
 - PWM frequency and duty granularity are port capabilities. The driver reports unsupported port modes instead of silently changing modulation.
 - **Duty = 0 is defined by the selected modulation**, not globally as a universal motor-off command. Explicit `brake()` and `coast()` commands must be available subject to variant capabilities.
 - VREF setting is software-controlled **only if an external DAC/PWM-filter/adjustable-reference circuit is fitted**; otherwise it is a fixed board setting.
-- IDRIVE is established by external resistor/hardware configuration and is **not** a runtime software register.
+- IDRIVE is fixed by hardware or adjusted through optional external circuitry; only five OCP-enabled levels are programmable. The fixed AVDD strap can be recorded as board metadata.
 - SO current readout requires ADC support and board-specific sense resistance, analog scaling, timing and calibration; avoid claiming current sign or validity where the datasheet does not guarantee them.
 - SNSOUT indicates current-chopping threshold activity and is **not interchangeable with nFAULT**.
 
 ## Implementation milestones
 
-1. Finalize public API contracts, enums, state diagrams and port capability flags.
+1. Header contract published; review before implementing.
 2. Host-side tests for E/P truth tables, sleep/wake timing and unsupported commands.
-3. Implement ISR notifications, deferred event processing and deadline scheduling.
-4. Add fault latch, explicit recovery, callback tests and overflow handling.
+3. Implement ISR notifications, coalesced notifications and external deadline integration.
+4. Add fault latch, explicit recovery, callback tests and lost-notification handling.
 5. Add PWM abstractions and optional ADC/DAC features.
 6. Verify behavior using a logic analyzer and real DRV8701E/P evaluation hardware.
 

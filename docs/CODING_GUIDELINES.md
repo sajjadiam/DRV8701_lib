@@ -21,7 +21,7 @@
 | Public functions | `drv8701_` + `snake_case` | `drv8701_set_pwm()` |
 | Private functions | `static` + `drv8701_` + `snake_case` | `drv8701_apply_outputs()` |
 | Types | `drv8701_..._t` | `drv8701_config_t` |
-| Enumeration values | `DRV8701_...` | `DRV8701_STATUS_OK` |
+| Enumeration values | `DRV8701_...` | `DRV8701_OK` |
 | Macros | `DRV8701_...` | `DRV8701_MAX_EVENTS` |
 | Local variables and fields | `snake_case` | `wake_deadline_us` |
 | Header guards | `DRV8701_<FILE>_H` | `DRV8701_PORT_H` |
@@ -110,16 +110,16 @@ static drv8701_status_t drv8701_encode_p_state(
 
 Avoid comments that merely repeat the function name. For non-obvious timing, ISR safety or nontrivial arithmetic, add a short rationale, including any datasheet section reference.
 
-## 6. Event-driven / non-blocking coding rules
+## 6. Scheduler-independent / non-blocking coding rules
 
-- ISR handlers shall only record state, set flags, or enqueue small fixed-size notifications. They shall never invoke application callbacks or wait for the main loop.
-- Event callbacks are dispatched from `drv8701_process` in application context and must be short.
-- `process` must have a documented upper bound on events processed per call; no unbounded event drain.
-- Every time-based transition uses a monotonic clock and scheduled deadline, not blocking sleep.
+- ISR handlers shall only record state, set coalesced flags or copy the latest sample; nFAULT additionally uses immediate dominant inhibit. They shall never invoke application callbacks or wait for the main loop.
+- Optional coalesced callbacks are delivered from `drv8701_process` in application context and must be short.
+- `process` performs bounded state transitions and fixed-size flag handling; no internal FIFO, dispatcher, timer manager or event budget.
+- Every time-based transition uses a monotonic clock and exposed deadline, not blocking sleep. Application owns all scheduling.
 - Handle interrupt/main concurrency using documented atomics or narrow port-defined critical sections. `volatile` alone does not ensure atomicity or synchronization.
-- Maintain explicit pending-target vs applied-state semantics. Faults invalidate queued motion unless policy explicitly permits otherwise.
+- Maintain explicit pending-target vs applied-state semantics. Faults invalidate pending motion unless policy explicitly permits otherwise.
 - Never silently auto-restart a motor after a fault.
-- Retain error visibility for dropped events, port failures and invalid state transitions.
+- Retain error visibility for lost external notifications, port failures and invalid state transitions.
 
 ## 7. Error handling and numerical correctness
 
@@ -133,7 +133,7 @@ Avoid comments that merely repeat the function name. For non-obvious timing, ISR
 
 ## 8. Files and include discipline
 
-- All core library `.c` and `.h` files must reside together in the flat `src/` directory (including `drv8701.c`, `drv8701.h` and `drv8701_port.h`). Do not create a separate `include/` directory.
+- All core library `.c` and `.h` files must reside together in the flat `src/` directory (including `drv8701.c`, `drv8701.h`  `drv8701_port.h` and `drv8701_config.h`). Do not create a separate `include/` directory.
 - All test sources, mocks, fixtures and test-specific build files must reside under `tests/`. Tests include the core headers from `src/` rather than duplicating them.
 - Optional platform-specific integration adapters belong under `ports/<platform>/`; usage examples belong under `examples/`. Neither directory is part of the portable core.
 - Design and coding documentation belongs under `docs/`; the project README stays at the repository root.
@@ -153,8 +153,8 @@ Every behavioral change needs a matching test. Minimum tests:
 - State transitions and invalid commands.
 - 0%/100% PWM boundaries and mode-specific inactive intervals.
 - Wake timing, deferred events, missed deadlines and clock wraparound.
-- Fault asserted/released transitions, no auto-restart, event overflow.
-- ISR-to-main notifications, queue ordering and multi-instance isolation.
+- Fault asserted/released transitions, no auto-restart, coalescing and lost notification fallback.
+- ISR-to-main notifications, fault-inhibit races and multi-instance isolation.
 - Port API error injection, ADC/DAC optional features and signal polarity.
 
 Use host builds with GCC/Clang, strict warnings and sanitizers where supported. Validate electrical behavior on a real board separately from unit tests.
