@@ -74,7 +74,7 @@ Use multi-line Doxygen when parameters or behavior require details:
 /**
  * @brief Requests a non-blocking wake-up transition.
  * @param[in,out] driver Initialized driver instance.
- * @return DRV8701_STATUS_OK if accepted, or an error status.
+ * @return DRV8701_PENDING if accepted, or an error status.
  * @pre The instance is initialized and not in an unrecoverable error state.
  * @note Completion is reported later by DRV8701_EVENT_READY.
  * @warning Do not call from ISR or from a driver callback.
@@ -110,6 +110,25 @@ static drv8701_status_t drv8701_encode_p_state(
 
 Avoid comments that merely repeat the function name. For non-obvious timing, ISR safety or nontrivial arithmetic, add a short rationale, including any datasheet section reference.
 
+## 5.1. C source organization (AS608 reference)
+
+Use [AS608_lib/src/as608.c](https://github.com/sajjadiam/AS608_lib/blob/main/src/as608.c) as the structural reference, not as a replacement for the rules above.
+
+- Begin with a short file description and the owning header, followed by standard-library includes, private constants/enums and shared helpers.
+- Use the following separator for each public API, with stable numbering matching its position in the public header:
+
+```c
+/* =========================================================================
+ * API 01: drv8701_init
+ * ========================================================================= */
+```
+
+- Place API-specific static helpers immediately before their public function, inside the numbered section. Shared helpers belong before the first API that uses them. Avoid unnecessary forward declarations.
+- Keep API 20 (drv8701_process) physically last, after the command and notification handlers it uses. Preserve its number.
+- Add concise datasheet section references to hardware-dependent sections and short comments above every static function.
+- Preserve the DRV8701-specific naming, brace placement, four-parameter limit, bounded execution and short-function rules even where AS608 differs.
+- Do not add dummy or success-returning placeholders for unimplemented APIs. Each implementation increment must state its supported subset and include corresponding tests.
+
 ## 6. Scheduler-independent / non-blocking coding rules
 
 - ISR handlers shall only record state, set coalesced flags or copy the latest sample; nFAULT additionally uses immediate dominant inhibit. They shall never invoke application callbacks or wait for the main loop.
@@ -133,7 +152,7 @@ Avoid comments that merely repeat the function name. For non-obvious timing, ISR
 
 ## 8. Files and include discipline
 
-- All core library `.c` and `.h` files must reside together in the flat `src/` directory (including `drv8701.c`, `drv8701.h`  `drv8701_port.h` and `drv8701_config.h`). Do not create a separate `include/` directory.
+- All core library `.c` and `.h` files must reside together in the flat `src/` directory (including `drv8701.c`, `drv8701.h`, `drv8701_port.h` and `drv8701_config.h`). Do not create a separate `include/` directory.
 - All test sources, mocks, fixtures and test-specific build files must reside under `tests/`. Tests include the core headers from `src/` rather than duplicating them.
 - Optional platform-specific integration adapters belong under `ports/<platform>/`; usage examples belong under `examples/`. Neither directory is part of the portable core.
 - Design and coding documentation belongs under `docs/`; the project README stays at the repository root.

@@ -4,7 +4,7 @@
 
 A portable, non-blocking, event-driven-ready, scheduler-independent C11 driver for the Texas Instruments **DRV8701E** (PH/EN) and **DRV8701P** (IN1/IN2) external-MOSFET brushed-DC motor gate drivers.
 
-> **Status:** Header contract published; implementation pending. No implementation or hardware validation yet.
+> **Status:** Initial implementation increment: only `drv8701_init()` and `drv8701_deinit()` are implemented. Other declared APIs are not linked yet; do not use this revision to drive a motor. Hardware validation pending.
 
 ## Goals
 
@@ -64,7 +64,7 @@ docs/ARCHITECTURE.md       Behavioral specification
 docs/CODING_GUIDELINES.md  Mandatory C11 / Doxygen conventions
 ```
 
-All core C source and header files reside together in `src/`; no separate `include/` directory is used. All tests, mocks and fixtures belong under `tests/`. Directories are initialized with `.gitkeep`; the three headers exist; the C implementation is planned.
+All core C source and header files reside together in `src/`; no separate `include/` directory is used. All tests, mocks and fixtures belong under `tests/`. Directories are initialized with `.gitkeep`; the three headers and first lifecycle implementation exist.
 
 ## Non-blocking, scheduler-independent contract
 
@@ -97,6 +97,15 @@ All core C source and header files reside together in `src/`; no separate `inclu
 - IDRIVE is fixed by hardware or adjusted through optional external circuitry; only five OCP-enabled levels are programmable. The fixed AVDD strap can be recorded as board metadata.
 - SO current readout requires ADC support and board-specific sense resistance, analog scaling, timing and calibration; avoid claiming current sign or validity where the datasheet does not guarantee them.
 - SNSOUT indicates current-chopping threshold activity and is **not interchangeable with nFAULT**.
+
+## First host test
+
+```sh
+cc -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror -Isrc src/drv8701.c tests/test_lifecycle.c -o test_lifecycle
+./test_lifecycle
+```
+
+The fixture is single-threaded; it does not validate real interrupt races or electrical behavior. A port must support safe inhibit and cleanup after an unsuccessful resource claim, and must keep its safety operations usable until successful deinit. The initial increment does not implement ISR notifications or process; do not enable motion or wire asynchronous notifications to it yet.
 
 ## Implementation milestones
 
