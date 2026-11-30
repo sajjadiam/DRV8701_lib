@@ -1,0 +1,52 @@
+name: STM32F407 reference port
+on:
+  push:
+    paths: ['src/**', 'ports/stm32/**', 'examples/stm32f407_e/**', 'tests/stm32/**', '.github/workflows/stm32.yml']
+  pull_request:
+    paths: ['src/**', 'ports/stm32/**', 'examples/stm32f407_e/**', 'tests/stm32/**', '.github/workflows/stm32.yml']
+jobs:
+  register-model:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run reference-port register-model tests
+        run: |
+          ${{ matrix.cc }} -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror \
+            -fsanitize=undefined -Isrc -Iports/stm32 -Itests/stm32/mock \
+            src/drv8701.c ports/stm32/drv8701_stm32f407_e.c tests/stm32/test_stm32f407_e.c \
+            -o /tmp/test_stm32
+          /tmp/test_stm32
+  cortex-m4:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: STMicroelectronics/cmsis-device-f4
+          ref: v2.6.10
+          path: vendor/device
+      - uses: actions/checkout@v4
+        with:
+          repository: ARM-software/CMSIS_5
+          ref: 5.9.0
+          path: vendor/cmsis
+      - name: Install ARM bare-metal compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi
+      - name: Compile Cortex-M4 core, adapter and example
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in src/drv8701.c ports/stm32/drv8701_stm32f407_e.c examples/stm32f407_e/motor_example.c; do
+            arm-none-eabi-gcc -std=c11 -mcpu=cortex-m4 -mthumb -ffreestanding -Os \
+              -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror \
+              -DSTM32F407xx -Isrc -Iports/stm32 -Iexamples/stm32f407_e \
+              -isystem vendor/device/Include -isystem vendor/cmsis/CMSIS/Core/Include \
+              -c "$file" -o "/tmp/$(basename "$file" .c).o"
+          done
+          arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -nostdlib -r \
+            /tmp/drv8701.o /tmp/drv8701_stm32f407_e.o /tmp/motor_example.o -o /tmp/reference.o

@@ -4,7 +4,7 @@
 
 A portable, non-blocking, event-driven-ready, scheduler-independent C11 driver for the Texas Instruments **DRV8701E** (PH/EN) and **DRV8701P** (IN1/IN2) external-MOSFET brushed-DC motor gate drivers.
 
-> **Status:** All 25 public APIs implemented; host review/hardening in progress. Hardware/port validation pending. Not production-qualified.
+> **Status:** All 25 portable APIs implemented; the core hardening revision passed host CI. An STM32F407 E-only reference port and integration example are included. Adapter CI and hardware validation remain separate; not production-qualified.
 
 ## Goals
 
@@ -97,6 +97,15 @@ All core C source and header files reside together in `src/`; no separate `inclu
 - IDRIVE is fixed by hardware or adjusted through optional external circuitry; only five OCP-enabled levels are programmable. The fixed AVDD strap can be recorded as board metadata.
 - SO current readout requires ADC support and board-specific sense resistance, analog scaling, timing and calibration; avoid claiming current sign or validity where the datasheet does not guarantee them.
 - SNSOUT indicates current-chopping threshold activity and is **not interchangeable with nFAULT**.
+
+## STM32 reference integration
+
+A CMSIS-only, fixed-resource STM32F407 port is available for DRV8701E,
+full/half bridge with drive-brake PWM and fixed analog settings.
+See [port instructions](ports/stm32/README.md) and the
+[owner-context example](examples/stm32f407_e/motor_example.c).
+The reference port does not support DRV8701P, ADC, SNSOUT or adjustable
+analog settings. These remain available through a suitable custom port.
 
 ## Host tests
 
