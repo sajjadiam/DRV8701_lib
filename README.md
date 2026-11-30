@@ -4,7 +4,7 @@
 
 A portable, non-blocking, event-driven-ready, scheduler-independent C11 driver for the Texas Instruments **DRV8701E** (PH/EN) and **DRV8701P** (IN1/IN2) external-MOSFET brushed-DC motor gate drivers.
 
-> **Status:** All 25 public APIs have initial implementations. Host tests and hardware validation are required; not a production-qualified release.
+> **Status:** All 25 public APIs implemented; host review/hardening in progress. Hardware/port validation pending. Not production-qualified.
 
 ## Goals
 

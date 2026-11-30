@@ -164,3 +164,11 @@ The core is compiled with `src/` as an include path. Test and optional platform-
 TI, *DRV8701 Brushed DC Motor Full-Bridge Gate Driver*, document **SLVSCX5B, Rev B (July 2015)**, sections 5, 6.5, 7.3.1 and 7.3.13, [PDF](https://www.ti.com/lit/ds/symlink/drv8701.pdf).
 
 Architecture decisions in this file (software fault latch, callbacks, coalesced mailboxes, duty normalization) are **library policy**, not claims that these behaviors exist inside the DRV8701 IC.
+
+## Review clarifications
+
+- A driver fault latch is a safety gate, not a mechanical stop or proof that the external FETs are off. The snapshot overlays a latched inhibit while lifecycle reporting may await owner processing.
+- READY and RECOVERED are coalesced notifications of an observed transition. A later IRQ can invalidate readiness before or during any callback. Never treat a callback as permission to bypass the live latch.
+- Reversal history survives sleep and recovery; a new opposite-direction command still observes a neutral guard. The application must ensure that the load permits the reversal.
+- ADC timeout vs completion is decided under producer exclusion. A completion already in the mailbox may be processed late if its acquisition timestamp is within the original request window and not in the future. A retired token cannot be revived. The last sample is historical, not live feedback.
+- The port must bound critical-section latency, and ensure dominant inhibit does not depend on a callback or on owner scheduling. Host tests do not establish real IRQ response time.

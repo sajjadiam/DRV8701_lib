@@ -20,6 +20,8 @@ typedef struct {
     drv8701_idrive_t idrive;
     unsigned int adc_cancel_count;
     bool analog_busy;
+    bool fail_disable_once;
+    bool fail_cancel;
     drv8701_bridge_output_t output;
 } mock_t;
 
@@ -62,6 +64,10 @@ static drv8701_port_status_t mock_disable(void *context)
     mock_t *mock = context;
     mock->inhibits++;
     mock->awake = false;
+    if (mock->fail_disable_once) {
+        mock->fail_disable_once = false;
+        return DRV8701_PORT_ERROR;
+    }
     return DRV8701_PORT_OK;
 }
 
@@ -458,8 +464,9 @@ static drv8701_port_status_t mock_adc_start(void *context, uint32_t request_id)
 /* Quiesce the mock ADC without waiting. */
 static drv8701_port_status_t mock_adc_cancel(void *context)
 {
-    ((mock_t *)context)->adc_cancel_count++;
-    return DRV8701_PORT_OK;
+    mock_t *mock = context;
+    mock->adc_cancel_count++;
+    return mock->fail_cancel ? DRV8701_PORT_ERROR : DRV8701_PORT_OK;
 }
 
 /* Check sample qualification, stale token rejection, timeout and late owner service. */
@@ -507,6 +514,93 @@ static void test_adc(void)
 }
 #endif
 
+
+/* The first failed inhibit must remain visible even if a retry succeeds. */
+static void test_inhibit_failure(void)
+{
+    mock_t mock = {0};
+    drv8701_port_t port = make_port(&mock);
+    drv8701_config_t config = make_config(&port);
+    drv8701_handle_t handle = {0};
+    drv8701_fault_info_t fault = {0};
+
+    ready(&handle, &mock, &config);
+    mock.fail_disable_once = true;
+    assert(drv8701_deinit(&handle) == DRV8701_ERROR_PORT);
+    assert(drv8701_get_fault(&handle, &fault) == DRV8701_OK);
+    assert(fault.latched && fault.disable_failed);
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+}
+
+/* Sleep must not erase the electrical reversal guard history. */
+static void test_reversal_after_sleep(void)
+{
+    mock_t mock = {0};
+    drv8701_port_t port = make_port(&mock);
+    drv8701_config_t config = make_config(&port);
+    drv8701_handle_t handle = {0};
+
+    ready(&handle, &mock, &config);
+    assert(drv8701_drive(&handle, DRV8701_DIRECTION_FORWARD, 5000U) == DRV8701_OK);
+    assert(drv8701_sleep(&handle) == DRV8701_PENDING);
+    assert(step(&handle, &mock, 100U) == DRV8701_OK);
+    assert(drv8701_wake_up(&handle) == DRV8701_PENDING);
+    assert(step(&handle, &mock, 1000U) == DRV8701_OK);
+    assert(drv8701_drive(&handle, DRV8701_DIRECTION_REVERSE, 5000U) == DRV8701_PENDING);
+    assert(step(&handle, &mock, 100U) == DRV8701_OK);
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+}
+
+/* A latched ISR fault must inhibit the visible bridge before owner processing. */
+static void test_snapshot_fault(void)
+{
+    mock_t mock = {0};
+    drv8701_port_t port = make_port(&mock);
+    drv8701_config_t config = make_config(&port);
+    drv8701_handle_t handle = {0};
+    drv8701_snapshot_t snapshot = {0};
+
+    ready(&handle, &mock, &config);
+    assert(drv8701_drive(&handle, DRV8701_DIRECTION_FORWARD, 5000U) == DRV8701_OK);
+    drv8701_on_fault(&handle, true, mock.now);
+    assert(drv8701_get_snapshot(&handle, &snapshot) == DRV8701_OK);
+    assert(snapshot.fault.latched && snapshot.bridge == DRV8701_BRIDGE_DISABLED);
+    assert(snapshot.duty == 0U && !snapshot.analog_applied);
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+}
+
+#if DRV8701_CFG_ENABLE_CURRENT_SENSE
+/* Reject future acquisition timestamps and retire tokens even if cancel fails. */
+static void test_adc_error_paths(void)
+{
+    mock_t mock = {0};
+    drv8701_port_t port = make_port(&mock);
+    port.capabilities |= DRV8701_CAP_CURRENT_SENSE;
+    port.ops.start_adc = mock_adc_start;
+    port.ops.cancel_adc = mock_adc_cancel;
+    drv8701_config_t config = make_config(&port);
+    config.current.shunt_uohm = 50000U;
+    config.current.amplifier_gain_milli = 20000U;
+    config.timing.adc_timeout_us = 200U;
+    drv8701_handle_t handle = {0};
+
+    ready(&handle, &mock, &config);
+    assert(drv8701_request_current(&handle) == DRV8701_PENDING);
+    const drv8701_adc_sample_t raw = {
+        .request_id = mock.adc_token, .timestamp_us = mock.now + 150U,
+        .voltage_uv = 1000000U, .drive_window_valid = true
+    };
+    drv8701_on_adc(&handle, &raw);
+    assert(step(&handle, &mock, 1U) == DRV8701_ERROR_TIMEOUT);
+    assert(drv8701_request_current(&handle) == DRV8701_PENDING);
+    mock.fail_cancel = true;
+    assert(step(&handle, &mock, 200U) == DRV8701_ERROR_PORT);
+    assert(!handle.adc_pending && handle.runtime.snapshot.state == DRV8701_STATE_ERROR);
+    mock.fail_cancel = false;
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+}
+#endif
+
 int main(void)
 {
     test_valid_init();
@@ -517,6 +611,9 @@ int main(void)
     test_fault_recovery();
     test_wake_fault();
     test_deadline_wrap();
+    test_inhibit_failure();
+    test_reversal_after_sleep();
+    test_snapshot_fault();
 #if DRV8701_CFG_ENABLE_VREF_CONTROL
     test_vref();
 #endif
@@ -525,6 +622,7 @@ int main(void)
 #endif
 #if DRV8701_CFG_ENABLE_CURRENT_SENSE
     test_adc();
+    test_adc_error_paths();
 #endif
     return 0;
 }

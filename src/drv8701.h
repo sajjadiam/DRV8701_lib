@@ -153,7 +153,7 @@ typedef struct {
     uint32_t amplifier_gain_milli; /**< Gain times 1000 (nominal 20000). */
     int32_t amplifier_offset_uv; /**< Calibrated SO offset, nominal 50000. */
     uint32_t initial_vref_uv; /**< Fixed or initial programmable VREF. */
-    uint32_t max_vref_uv; /**< Board-qualified ceiling <= actual AVDD. */
+    uint32_t max_vref_uv; /**< Board-qualified ceiling <= actual AVDD (never above 5200000 uV). */
     uint32_t max_current_ma; /**< Board-approved chopping setpoint ceiling. */
 } drv8701_current_config_t;
 /** @brief Gate strength fixed or initial setting and static protection metadata. */
@@ -186,7 +186,7 @@ typedef struct {
 /** @brief Coherent software state and last known electrical diagnostics. */
 typedef struct {
     drv8701_state_t state; /**< Lifecycle. */
-    drv8701_bridge_state_t bridge; /**< Applied logical output. */
+    drv8701_bridge_state_t bridge; /**< Applied logical output; pending fault inhibit overlays DISABLED. */
     drv8701_direction_t direction; /**< Last applied direction. */
     drv8701_pwm_mode_t pwm_mode; /**< Applied modulation. */
     uint16_t duty; /**< Applied drive fraction. */
