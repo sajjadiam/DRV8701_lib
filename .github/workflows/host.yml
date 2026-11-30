@@ -1,0 +1,29 @@
+name: Host C11 checks
+on:
+  push:
+    paths: ['src/**', 'tests/**', '.github/workflows/host.yml']
+  pull_request:
+    paths: ['src/**', 'tests/**', '.github/workflows/host.yml']
+jobs:
+  lifecycle:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run every feature configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for mask in $(seq 0 15); do
+            ${{ matrix.cc }} -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror \
+              -fsanitize=undefined -Isrc \
+              -DDRV8701_CFG_ENABLE_CURRENT_SENSE=$((mask & 1)) \
+              -DDRV8701_CFG_ENABLE_VREF_CONTROL=$(((mask >> 1) & 1)) \
+              -DDRV8701_CFG_ENABLE_IDRIVE_CONTROL=$(((mask >> 2) & 1)) \
+              -DDRV8701_CFG_ENABLE_CALLBACKS=$(((mask >> 3) & 1)) \
+              src/drv8701.c tests/test_lifecycle.c -o /tmp/test_drv8701
+            /tmp/test_drv8701
+          done

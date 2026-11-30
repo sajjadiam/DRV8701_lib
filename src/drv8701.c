@@ -13,6 +13,13 @@
     DRV8701_CAP_DUAL_PWM | DRV8701_CAP_SYNC_ADC | DRV8701_CAP_PWM_PIN1 | DRV8701_CAP_PWM_PIN2)
 
 #define DRV8701_IDRIVE_MASK UINT32_C(0x1F)
+#define DRV8701_IRQ_ARMED UINT32_C(1)
+#define DRV8701_IRQ_ASSERT UINT32_C(2)
+#define DRV8701_IRQ_RELEASE UINT32_C(4)
+#define DRV8701_IRQ_SNS UINT32_C(8)
+#define DRV8701_IRQ_SNS_ASSERT UINT32_C(16)
+#define DRV8701_IRQ_SNS_RELEASE UINT32_C(32)
+#define DRV8701_DRIVE_HISTORY UINT32_C(1)
 
 _Static_assert(DRV8701_DUTY_MAX <= UINT16_MAX, "Duty must fit uint16_t");
 _Static_assert(DRV8701_EVENT_ERROR < 32, "Notification flags must fit uint32_t");
@@ -100,6 +107,35 @@ static drv8701_bridge_output_t drv8701_initial_output(const drv8701_config_t *co
     };
 }
 
+/* Mark a coalesced notification without allocating a queue. */
+static void drv8701_mark(drv8701_handle_t *handle, drv8701_event_type_t event)
+{
+#if DRV8701_CFG_ENABLE_CALLBACKS
+    if (handle->config.callback != NULL) {
+        handle->runtime.notification_flags |= UINT32_C(1) << (unsigned int)event;
+    }
+#else
+    (void)handle;
+    (void)event;
+#endif
+}
+
+/* Announce pending work without depending on successful external delivery. */
+static void drv8701_notify(const drv8701_handle_t *handle)
+{
+    const drv8701_port_t *port = handle->config.port;
+
+    if (port->ops.notify_work != NULL) {
+        port->ops.notify_work(port->context);
+    }
+}
+
+/* Compare modulo timestamps within the documented half-range. */
+static bool drv8701_due(uint32_t now, uint32_t deadline)
+{
+    return (uint32_t)(now - deadline) <= DRV8701_INTERVAL_MAX_US;
+}
+
 /* Preserve the error and inhibit information if a lifecycle operation fails. */
 static drv8701_status_t drv8701_lifecycle_error(drv8701_handle_t *handle)
 {
@@ -107,17 +143,24 @@ static drv8701_status_t drv8701_lifecycle_error(drv8701_handle_t *handle)
     const bool failed = port->ops.force_disable(port->context) != DRV8701_PORT_OK;
     const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
 
+    handle->irq.flags &= ~DRV8701_IRQ_ARMED;
     handle->irq.fault.latched = true;
     handle->irq.fault.disable_failed |= failed;
     handle->runtime.snapshot.fault = handle->irq.fault;
     handle->runtime.snapshot.state = DRV8701_STATE_ERROR;
     handle->runtime.snapshot.bridge = DRV8701_BRIDGE_DISABLED;
     handle->runtime.snapshot.last_error = DRV8701_ERROR_PORT;
+    handle->runtime.snapshot.duty = 0U;
+    handle->runtime.snapshot.analog_applied = false;
+    handle->runtime.snapshot.current_limiting_known = false;
     handle->runtime.target_bridge = DRV8701_BRIDGE_DISABLED;
     handle->runtime.target_duty = 0U;
     handle->runtime.snapshot.reversal_pending = false;
     port->ops.critical_exit(port->context, token);
 
+    drv8701_mark(handle, DRV8701_EVENT_ERROR);
+    drv8701_mark(handle, DRV8701_EVENT_STATE_CHANGED);
+    drv8701_notify(handle);
     return DRV8701_ERROR_PORT;
 }
 
@@ -275,6 +318,7 @@ static drv8701_status_t drv8701_start_initial_sleep(drv8701_handle_t *handle)
 
     handle->runtime.state_deadline_us = port->ops.get_time_us(port->context) +
                                         handle->config.timing.sleep_us;
+    drv8701_notify(handle);
     return DRV8701_PENDING;
 }
 
@@ -352,4 +396,977 @@ drv8701_status_t drv8701_deinit(drv8701_handle_t *handle)
     /* Successful port release guarantees that no producer can access this storage. */
     *handle = (drv8701_handle_t){0};
     return DRV8701_OK;
+}
+
+/* =========================================================================
+ * API 03: drv8701_sleep
+ * ========================================================================= */
+
+/* Reject invalid owner calls before accessing the port. */
+static drv8701_status_t drv8701_owner(const drv8701_handle_t *handle)
+{
+    if (handle == NULL) {
+        return DRV8701_ERROR_INVALID_ARG;
+    }
+    if (!handle->runtime.initialized) {
+        return DRV8701_ERROR_NOT_INITIALIZED;
+    }
+    return handle->runtime.processing ? DRV8701_ERROR_INVALID_STATE : DRV8701_OK;
+}
+
+/* Clear the drive target and all pending reversal work. */
+static void drv8701_cancel_motion(drv8701_handle_t *handle)
+{
+    handle->runtime.target_bridge = DRV8701_BRIDGE_DISABLED;
+    handle->runtime.target_duty = 0U;
+    handle->runtime.snapshot.reversal_pending = false;
+}
+
+/* Update lifecycle state and report the transition on the next process pass. */
+static void drv8701_change_state(drv8701_handle_t *handle, drv8701_state_t state)
+{
+    if (handle->runtime.snapshot.state != state) {
+        handle->runtime.snapshot.state = state;
+        drv8701_mark(handle, DRV8701_EVENT_STATE_CHANGED);
+    }
+}
+
+/* Record a commanded non-driving output after a successful inhibit. */
+static void drv8701_disabled(drv8701_handle_t *handle)
+{
+    drv8701_cancel_motion(handle);
+    handle->runtime.pending_flags &= ~DRV8701_DRIVE_HISTORY;
+    handle->runtime.snapshot.bridge = DRV8701_BRIDGE_DISABLED;
+    handle->runtime.snapshot.duty = 0U;
+    handle->runtime.snapshot.analog_applied = false;
+    handle->runtime.snapshot.current_limiting_known = false;
+    drv8701_mark(handle, DRV8701_EVENT_BRIDGE_CHANGED);
+}
+
+/* Disarm fault interpretation during commanded sleep, preserving the latch. */
+static drv8701_status_t drv8701_enter_sleep(drv8701_handle_t *handle)
+{
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+
+    handle->irq.flags &= ~DRV8701_IRQ_ARMED;
+    handle->irq.fault.input_known = false;
+    const drv8701_port_status_t status = port->ops.set_sleep(port->context, false);
+    port->ops.critical_exit(port->context, token);
+
+    if (status != DRV8701_PORT_OK || !drv8701_quiesce_adc(handle)) {
+        return drv8701_lifecycle_error(handle);
+    }
+
+    drv8701_disabled(handle);
+    handle->runtime.state_deadline_us = port->ops.get_time_us(port->context) +
+                                        handle->config.timing.sleep_us;
+    return DRV8701_PENDING;
+}
+
+drv8701_status_t drv8701_sleep(drv8701_handle_t *handle)
+{
+    const drv8701_status_t status = drv8701_owner(handle);
+
+    if (status != DRV8701_OK) {
+        return status;
+    }
+    switch (handle->runtime.snapshot.state) {
+        case DRV8701_STATE_SLEEP: return DRV8701_OK;
+        case DRV8701_STATE_SLEEPING: return DRV8701_PENDING;
+        case DRV8701_STATE_ERROR:
+        case DRV8701_STATE_FAULT:
+        case DRV8701_STATE_RECOVERING: return DRV8701_ERROR_INVALID_STATE;
+        default: break;
+    }
+    const drv8701_status_t result = drv8701_enter_sleep(handle);
+    if (result == DRV8701_PENDING) {
+        drv8701_change_state(handle, DRV8701_STATE_SLEEPING);
+        drv8701_notify(handle);
+    }
+    return result;
+}
+
+/* =========================================================================
+ * API 04: drv8701_wake_up
+ * =========================================================================
+ * TI SLVSCX5B section 6.5: wait for tWAKE after raising nSLEEP.
+ */
+
+/* Read the independent latch with all ISR writers excluded. */
+static drv8701_fault_info_t drv8701_fault_copy(const drv8701_handle_t *handle)
+{
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+    const drv8701_fault_info_t fault = handle->irq.fault;
+
+    port->ops.critical_exit(port->context, token);
+    return fault;
+}
+
+/* Set neutral pins before raising nSLEEP; never replay a previous drive. */
+static drv8701_status_t drv8701_begin_wake(drv8701_handle_t *handle, bool recovery)
+{
+    const drv8701_port_t *port = handle->config.port;
+    drv8701_bridge_output_t output = drv8701_initial_output(&handle->config);
+    output.frequency_hz = handle->runtime.snapshot.pwm_frequency_hz;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+
+    if ((!recovery && handle->irq.fault.latched) ||
+        (handle->irq.flags & DRV8701_IRQ_ASSERT) != 0U) {
+        port->ops.critical_exit(port->context, token);
+        return DRV8701_ERROR_FAULT_ACTIVE;
+    }
+
+    const bool ok = port->ops.apply_bridge(port->context, &output) == DRV8701_PORT_OK &&
+                    port->ops.set_sleep(port->context, true) == DRV8701_PORT_OK;
+    if (ok) {
+        handle->irq.flags |= DRV8701_IRQ_ARMED;
+        handle->irq.fault.input_known = false;
+    }
+    port->ops.critical_exit(port->context, token);
+
+    if (!ok) {
+        return drv8701_lifecycle_error(handle);
+    }
+
+    handle->runtime.state_deadline_us = port->ops.get_time_us(port->context) +
+                                        handle->config.timing.wakeup_us;
+    return DRV8701_PENDING;
+}
+
+drv8701_status_t drv8701_wake_up(drv8701_handle_t *handle)
+{
+    const drv8701_status_t status = drv8701_owner(handle);
+    if (status != DRV8701_OK) {
+        return status;
+    }
+    if (drv8701_fault_copy(handle).latched) {
+        return DRV8701_ERROR_FAULT_ACTIVE;
+    }
+    if (handle->runtime.snapshot.state == DRV8701_STATE_READY) {
+        return DRV8701_OK;
+    }
+    if (handle->runtime.snapshot.state == DRV8701_STATE_WAKING) {
+        return DRV8701_ERROR_BUSY;
+    }
+    if (handle->runtime.snapshot.state != DRV8701_STATE_SLEEP) {
+        return DRV8701_ERROR_INVALID_STATE;
+    }
+
+    /* This increment supports fixed analog hardware; do not enable an
+     * adjustable board until its wake-time analog restoration is implemented. */
+    if ((handle->runtime.capabilities &
+         (DRV8701_CAP_VREF_CONTROL | DRV8701_CAP_IDRIVE_CONTROL)) != 0U) {
+        return DRV8701_ERROR_UNSUPPORTED;
+    }
+
+    const drv8701_status_t result = drv8701_begin_wake(handle, false);
+    if (result == DRV8701_PENDING) {
+        drv8701_change_state(handle, DRV8701_STATE_WAKING);
+        drv8701_notify(handle);
+    }
+    return result;
+}
+
+/* =========================================================================
+ * API 05: drv8701_drive
+ * =========================================================================
+ * TI SLVSCX5B tables 1-4. Duty always denotes the drive interval.
+ */
+
+/* Require READY and check the ISR latch, not only the owner snapshot. */
+static drv8701_status_t drv8701_ready(const drv8701_handle_t *handle)
+{
+    const drv8701_status_t status = drv8701_owner(handle);
+    if (status != DRV8701_OK) {
+        return status;
+    }
+    if (drv8701_fault_copy(handle).latched) {
+        return DRV8701_ERROR_FAULT_ACTIVE;
+    }
+    return handle->runtime.snapshot.state == DRV8701_STATE_READY ?
+           DRV8701_OK : DRV8701_ERROR_INVALID_STATE;
+}
+
+/* Encode static inactive states; E half-bridge PH must remain low. */
+static drv8701_bridge_output_t drv8701_neutral(
+    const drv8701_handle_t *handle,
+    drv8701_bridge_state_t state
+)
+{
+    drv8701_bridge_output_t out = drv8701_initial_output(&handle->config);
+    out.frequency_hz = handle->runtime.snapshot.pwm_frequency_hz;
+
+    if (state == DRV8701_BRIDGE_BRAKE && handle->config.model == DRV8701_MODEL_P) {
+        out.pin1 = DRV8701_PIN_HIGH;
+        out.pin2 = DRV8701_PIN_HIGH;
+    }
+    return out;
+}
+
+/* Convert duty endpoints into constant logic levels, not timer corner cases. */
+static drv8701_pin_mode_t drv8701_pwm_pin(uint16_t duty, bool active_high)
+{
+    if (duty == 0U) {
+        return active_high ? DRV8701_PIN_LOW : DRV8701_PIN_HIGH;
+    }
+    if (duty == DRV8701_DUTY_MAX) {
+        return active_high ? DRV8701_PIN_HIGH : DRV8701_PIN_LOW;
+    }
+    return active_high ? DRV8701_PIN_PWM_ACTIVE_HIGH : DRV8701_PIN_PWM_ACTIVE_LOW;
+}
+
+/* Encode P full/half bridge with exactly one modulated pin. */
+static void drv8701_encode_p(
+    const drv8701_handle_t *handle,
+    drv8701_direction_t direction,
+    drv8701_bridge_output_t *out
+)
+{
+    const bool forward = handle->config.topology == DRV8701_TOPOLOGY_FULL_BRIDGE &&
+                         direction == DRV8701_DIRECTION_FORWARD;
+    const bool brake = handle->runtime.snapshot.pwm_mode == DRV8701_PWM_DRIVE_BRAKE;
+    const drv8701_pin_mode_t pwm = drv8701_pwm_pin(out->duty, !brake);
+
+    if (forward) {
+        out->pin1 = brake ? DRV8701_PIN_HIGH : pwm;
+        out->pin2 = brake ? pwm : DRV8701_PIN_LOW;
+    } else {
+        out->pin1 = brake ? pwm : DRV8701_PIN_LOW;
+        out->pin2 = brake ? DRV8701_PIN_HIGH : pwm;
+    }
+}
+
+/* Encode drive without allowing an invalid half-bridge pin combination. */
+static drv8701_bridge_output_t drv8701_encode_drive(
+    const drv8701_handle_t *handle,
+    drv8701_direction_t direction,
+    uint16_t duty
+)
+{
+    drv8701_bridge_output_t out = drv8701_neutral(handle, DRV8701_BRIDGE_COAST);
+    out.duty = duty;
+
+    if (handle->config.model == DRV8701_MODEL_E) {
+        out.pin1 = handle->config.topology == DRV8701_TOPOLOGY_FULL_BRIDGE &&
+                   direction == DRV8701_DIRECTION_FORWARD ?
+                   DRV8701_PIN_HIGH : DRV8701_PIN_LOW;
+        out.pin2 = drv8701_pwm_pin(duty, true);
+    } else {
+        drv8701_encode_p(handle, direction, &out);
+    }
+    return out;
+}
+
+/* Apply a bridge write atomically with the software fault admission check. */
+static drv8701_status_t drv8701_apply(
+    drv8701_handle_t *handle,
+    const drv8701_bridge_output_t *output,
+    drv8701_bridge_state_t state
+)
+{
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+
+    if (handle->irq.fault.latched) {
+        port->ops.critical_exit(port->context, token);
+        return DRV8701_ERROR_FAULT_ACTIVE;
+    }
+
+    if ((handle->runtime.capabilities & DRV8701_CAP_FAULT_INPUT) != 0U) {
+        bool active = false;
+        if (port->ops.read_fault(port->context, &active) != DRV8701_PORT_OK) {
+            port->ops.critical_exit(port->context, token);
+            return drv8701_lifecycle_error(handle);
+        }
+        if (active) {
+            port->ops.critical_exit(port->context, token);
+            drv8701_on_fault(handle, true, port->ops.get_time_us(port->context));
+            return DRV8701_ERROR_FAULT_ACTIVE;
+        }
+    }
+    const drv8701_port_status_t status = port->ops.apply_bridge(port->context, output);
+    port->ops.critical_exit(port->context, token);
+    if (status != DRV8701_PORT_OK) {
+        return drv8701_lifecycle_error(handle);
+    }
+
+    handle->runtime.snapshot.bridge = state;
+    handle->runtime.snapshot.duty = output->duty;
+    drv8701_mark(handle, DRV8701_EVENT_BRIDGE_CHANGED);
+    return DRV8701_OK;
+}
+
+/* Select the inactive interval for a zero-drive or reversal command. */
+static drv8701_bridge_state_t drv8701_inactive(const drv8701_handle_t *handle)
+{
+    return handle->runtime.snapshot.pwm_mode == DRV8701_PWM_DRIVE_BRAKE ?
+           DRV8701_BRIDGE_BRAKE : DRV8701_BRIDGE_COAST;
+}
+
+/* Apply a target and record the last energized direction only on success. */
+static drv8701_status_t drv8701_apply_drive(
+    drv8701_handle_t *handle,
+    drv8701_direction_t direction,
+    uint16_t duty
+)
+{
+    const drv8701_bridge_output_t out = drv8701_encode_drive(handle, direction, duty);
+    const drv8701_bridge_state_t drive = direction == DRV8701_DIRECTION_FORWARD ?
+        DRV8701_BRIDGE_FORWARD : DRV8701_BRIDGE_REVERSE;
+    const drv8701_status_t status = drv8701_apply(handle, &out,
+        duty == 0U ? drv8701_inactive(handle) : drive);
+
+    if (status == DRV8701_OK) {
+        handle->runtime.target_bridge = drive;
+        handle->runtime.target_direction = direction;
+        handle->runtime.target_duty = duty;
+        if (duty != 0U) {
+            handle->runtime.snapshot.direction = direction;
+            handle->runtime.pending_flags |= DRV8701_DRIVE_HISTORY;
+        }
+    }
+    return status;
+}
+
+/* Start a fresh neutral dwell for every opposite nonzero drive after energizing. */
+static drv8701_status_t drv8701_start_reversal(
+    drv8701_handle_t *handle,
+    drv8701_direction_t direction,
+    uint16_t duty
+)
+{
+    const drv8701_bridge_state_t neutral = drv8701_inactive(handle);
+    const drv8701_bridge_output_t out = drv8701_neutral(handle, neutral);
+    const drv8701_status_t status = drv8701_apply(handle, &out, neutral);
+    if (status != DRV8701_OK) {
+        return status;
+    }
+
+    const drv8701_port_t *port = handle->config.port;
+    handle->runtime.target_bridge = direction == DRV8701_DIRECTION_FORWARD ?
+        DRV8701_BRIDGE_FORWARD : DRV8701_BRIDGE_REVERSE;
+    handle->runtime.target_direction = direction;
+    handle->runtime.target_duty = duty;
+    handle->runtime.snapshot.reversal_pending = true;
+    handle->runtime.reversal_deadline_us = port->ops.get_time_us(port->context) +
+                                           handle->config.timing.reversal_guard_us;
+    return DRV8701_PENDING;
+}
+
+drv8701_status_t drv8701_drive(
+    drv8701_handle_t *handle,
+    drv8701_direction_t direction,
+    uint16_t duty
+)
+{
+    const drv8701_status_t status = drv8701_ready(handle);
+    if (status != DRV8701_OK) {
+        return status;
+    }
+    if (direction != DRV8701_DIRECTION_FORWARD && direction != DRV8701_DIRECTION_REVERSE) {
+        return DRV8701_ERROR_INVALID_ARG;
+    }
+    if (duty > DRV8701_DUTY_MAX) {
+        return DRV8701_ERROR_OUT_OF_RANGE;
+    }
+    if (direction == DRV8701_DIRECTION_REVERSE &&
+        handle->config.topology == DRV8701_TOPOLOGY_HALF_BRIDGE) {
+        return DRV8701_ERROR_UNSUPPORTED;
+    }
+    if (handle->runtime.snapshot.reversal_pending) {
+        return DRV8701_ERROR_BUSY;
+    }
+
+    const bool reverse = duty != 0U &&
+        (handle->runtime.pending_flags & DRV8701_DRIVE_HISTORY) != 0U &&
+        direction != handle->runtime.snapshot.direction;
+    const drv8701_status_t result = reverse ?
+        drv8701_start_reversal(handle, direction, duty) :
+        drv8701_apply_drive(handle, direction, duty);
+    drv8701_notify(handle);
+    return result;
+}
+
+/* =========================================================================
+ * API 06: drv8701_brake
+ * ========================================================================= */
+
+/* Apply explicit neutral state and cancel any accepted pending drive. */
+static drv8701_status_t drv8701_stop_at(
+    drv8701_handle_t *handle,
+    drv8701_bridge_state_t state
+)
+{
+    const drv8701_bridge_output_t out = drv8701_neutral(handle, state);
+    const drv8701_status_t status = drv8701_apply(handle, &out, state);
+    if (status == DRV8701_OK) {
+        drv8701_cancel_motion(handle);
+        drv8701_notify(handle);
+    }
+    return status;
+}
+
+drv8701_status_t drv8701_brake(drv8701_handle_t *handle)
+{
+    const drv8701_status_t status = drv8701_ready(handle);
+    return status == DRV8701_OK ? drv8701_stop_at(handle, DRV8701_BRIDGE_BRAKE) : status;
+}
+
+/* =========================================================================
+ * API 07: drv8701_coast
+ * ========================================================================= */
+
+drv8701_status_t drv8701_coast(drv8701_handle_t *handle)
+{
+    const drv8701_status_t status = drv8701_ready(handle);
+    if (status != DRV8701_OK) {
+        return status;
+    }
+    if (handle->config.model != DRV8701_MODEL_P) {
+        return DRV8701_ERROR_UNSUPPORTED;
+    }
+    return drv8701_stop_at(handle, DRV8701_BRIDGE_COAST);
+}
+
+/* =========================================================================
+ * API 08: drv8701_set_duty
+ * ========================================================================= */
+
+drv8701_status_t drv8701_set_duty(drv8701_handle_t *handle, uint16_t duty)
+{
+    const drv8701_status_t status = drv8701_ready(handle);
+    if (status != DRV8701_OK) {
+        return status;
+    }
+    if (duty > DRV8701_DUTY_MAX) {
+        return DRV8701_ERROR_OUT_OF_RANGE;
+    }
+    if (handle->runtime.target_bridge != DRV8701_BRIDGE_FORWARD &&
+        handle->runtime.target_bridge != DRV8701_BRIDGE_REVERSE) {
+        return DRV8701_ERROR_INVALID_STATE;
+    }
+    if (handle->runtime.snapshot.reversal_pending) {
+        handle->runtime.target_duty = duty;
+        return DRV8701_PENDING;
+    }
+    return drv8701_drive(handle, handle->runtime.target_direction, duty);
+}
+
+/* =========================================================================
+ * API 09: drv8701_set_pwm_frequency
+ * ========================================================================= */
+
+/* Configuration changes must not silently energize a stored zero-duty target. */
+static drv8701_status_t drv8701_configurable(const drv8701_handle_t *handle)
+{
+    const drv8701_status_t status = drv8701_owner(handle);
+    if (status != DRV8701_OK) {
+        return status;
+    }
+    if (drv8701_fault_copy(handle).latched) {
+        return DRV8701_ERROR_FAULT_ACTIVE;
+    }
+    if ((handle->runtime.snapshot.state != DRV8701_STATE_SLEEP &&
+         handle->runtime.snapshot.state != DRV8701_STATE_READY) ||
+        handle->runtime.target_bridge == DRV8701_BRIDGE_FORWARD ||
+        handle->runtime.target_bridge == DRV8701_BRIDGE_REVERSE) {
+        return DRV8701_ERROR_INVALID_STATE;
+    }
+    return DRV8701_OK;
+}
+
+drv8701_status_t drv8701_set_pwm_frequency(drv8701_handle_t *handle, uint32_t frequency_hz)
+{
+    const drv8701_status_t status = drv8701_configurable(handle);
+    if (status != DRV8701_OK) {
+        return status;
+    }
+    drv8701_config_t candidate = handle->config;
+    candidate.pwm.frequency_hz = frequency_hz;
+    candidate.pwm.mode = handle->runtime.snapshot.pwm_mode;
+    const drv8701_status_t valid = drv8701_validate_pwm(&candidate, handle->runtime.capabilities);
+    if (valid != DRV8701_OK) {
+        return valid;
+    }
+    handle->runtime.snapshot.pwm_frequency_hz = frequency_hz;
+    drv8701_mark(handle, DRV8701_EVENT_PWM_CHANGED);
+    drv8701_notify(handle);
+    return DRV8701_OK;
+}
+
+/* =========================================================================
+ * API 10: drv8701_set_pwm_mode
+ * ========================================================================= */
+
+drv8701_status_t drv8701_set_pwm_mode(drv8701_handle_t *handle, drv8701_pwm_mode_t mode)
+{
+    const drv8701_status_t status = drv8701_configurable(handle);
+    if (status != DRV8701_OK) {
+        return status;
+    }
+    if (mode != DRV8701_PWM_DRIVE_BRAKE && mode != DRV8701_PWM_DRIVE_COAST) {
+        return DRV8701_ERROR_INVALID_ARG;
+    }
+    drv8701_config_t candidate = handle->config;
+    candidate.pwm.frequency_hz = handle->runtime.snapshot.pwm_frequency_hz;
+    candidate.pwm.mode = mode;
+    const drv8701_status_t valid = drv8701_validate_pwm(&candidate, handle->runtime.capabilities);
+    if (valid != DRV8701_OK) {
+        return valid;
+    }
+    handle->runtime.snapshot.pwm_mode = mode;
+    drv8701_mark(handle, DRV8701_EVENT_PWM_CHANGED);
+    drv8701_notify(handle);
+    return DRV8701_OK;
+}
+
+/* =========================================================================
+ * API 16: drv8701_get_fault
+ * ========================================================================= */
+
+drv8701_status_t drv8701_get_fault(const drv8701_handle_t *handle, drv8701_fault_info_t *fault)
+{
+    if (handle == NULL || fault == NULL) {
+        return DRV8701_ERROR_INVALID_ARG;
+    }
+    if (!handle->runtime.initialized) {
+        return DRV8701_ERROR_NOT_INITIALIZED;
+    }
+    *fault = drv8701_fault_copy(handle);
+    return DRV8701_OK;
+}
+
+/* =========================================================================
+ * API 17: drv8701_recover
+ * ========================================================================= */
+
+drv8701_status_t drv8701_recover(drv8701_handle_t *handle)
+{
+    const drv8701_status_t status = drv8701_owner(handle);
+    if (status != DRV8701_OK) {
+        return status;
+    }
+    if (handle->runtime.snapshot.state == DRV8701_STATE_RECOVERING) {
+        return DRV8701_ERROR_BUSY;
+    }
+    if (handle->runtime.snapshot.state != DRV8701_STATE_FAULT) {
+        return DRV8701_ERROR_INVALID_STATE;
+    }
+
+    const drv8701_status_t result = drv8701_enter_sleep(handle);
+    if (result == DRV8701_PENDING) {
+        const drv8701_port_t *port = handle->config.port;
+        handle->runtime.recovery_waking = false;
+        handle->runtime.recovery_deadline_us = port->ops.get_time_us(port->context) +
+                                              handle->config.timing.recovery_timeout_us;
+        drv8701_change_state(handle, DRV8701_STATE_RECOVERING);
+        drv8701_notify(handle);
+    }
+    return result;
+}
+
+/* =========================================================================
+ * API 18: drv8701_get_snapshot
+ * ========================================================================= */
+
+drv8701_status_t drv8701_get_snapshot(
+    const drv8701_handle_t *handle,
+    drv8701_snapshot_t *snapshot
+)
+{
+    if (handle == NULL || snapshot == NULL) {
+        return DRV8701_ERROR_INVALID_ARG;
+    }
+    if (!handle->runtime.initialized) {
+        return DRV8701_ERROR_NOT_INITIALIZED;
+    }
+    *snapshot = handle->runtime.snapshot;
+    snapshot->fault = drv8701_fault_copy(handle);
+    /* Latch is current even if owner lifecycle/bridge fields await process. */
+    return DRV8701_OK;
+}
+
+/* =========================================================================
+ * API 19: drv8701_get_capabilities
+ * ========================================================================= */
+
+uint32_t drv8701_get_capabilities(const drv8701_handle_t *handle)
+{
+    return handle != NULL && handle->runtime.initialized ? handle->runtime.capabilities : 0U;
+}
+
+/* =========================================================================
+ * API 22: drv8701_next_deadline
+ * ========================================================================= */
+
+/* Select the nearer deadline using modular ordering. */
+static void drv8701_select_deadline(uint32_t candidate, uint32_t *selected, bool *found)
+{
+    if (!*found || (candidate != *selected && drv8701_due(*selected, candidate))) {
+        *selected = candidate;
+        *found = true;
+    }
+}
+
+bool drv8701_next_deadline(const drv8701_handle_t *handle, uint32_t *deadline_us)
+{
+    if (handle == NULL || deadline_us == NULL || !handle->runtime.initialized) {
+        return false;
+    }
+    const drv8701_runtime_t *rt = &handle->runtime;
+    uint32_t selected = 0U;
+    bool found = false;
+
+    if (rt->snapshot.state == DRV8701_STATE_SLEEPING ||
+        rt->snapshot.state == DRV8701_STATE_WAKING ||
+        rt->snapshot.state == DRV8701_STATE_RECOVERING) {
+        drv8701_select_deadline(rt->state_deadline_us, &selected, &found);
+    }
+    if (rt->snapshot.state == DRV8701_STATE_RECOVERING) {
+        drv8701_select_deadline(rt->recovery_deadline_us, &selected, &found);
+    }
+    if (rt->snapshot.reversal_pending) {
+        drv8701_select_deadline(rt->reversal_deadline_us, &selected, &found);
+    }
+    if (found) {
+        *deadline_us = selected;
+    }
+    return found;
+}
+
+/* =========================================================================
+ * API 21: drv8701_has_pending
+ * ========================================================================= */
+
+bool drv8701_has_pending(const drv8701_handle_t *handle)
+{
+    if (handle == NULL || !handle->runtime.initialized) {
+        return false;
+    }
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+    const bool irq = (handle->irq.flags & ~DRV8701_IRQ_ARMED) != 0U;
+    port->ops.critical_exit(port->context, token);
+
+    uint32_t deadline = 0U;
+    return irq || handle->runtime.notification_flags != 0U ||
+           (drv8701_next_deadline(handle, &deadline) &&
+            drv8701_due(port->ops.get_time_us(port->context), deadline));
+}
+
+/* =========================================================================
+ * API 23: drv8701_on_fault
+ * ========================================================================= */
+
+/* Latch a meaningful assertion while the notification producers are excluded. */
+static void drv8701_latch_assertion(drv8701_handle_t *handle, uint32_t timestamp_us)
+{
+    const drv8701_port_t *port = handle->config.port;
+    drv8701_fault_info_t *fault = &handle->irq.fault;
+
+    if (!fault->input_known || !fault->active) {
+        if (fault->count != UINT32_MAX) {
+            fault->count++;
+        }
+        fault->timestamp_us = timestamp_us;
+    }
+    fault->active = true;
+    fault->input_known = true;
+    fault->latched = true;
+    handle->irq.flags |= DRV8701_IRQ_ASSERT;
+    handle->irq.flags &= ~DRV8701_IRQ_ARMED;
+    fault->disable_failed |= port->ops.force_disable(port->context) != DRV8701_PORT_OK;
+}
+
+void drv8701_on_fault(drv8701_handle_t *handle, bool active, uint32_t timestamp_us)
+{
+    if (handle == NULL || !handle->runtime.initialized ||
+        (handle->runtime.capabilities & DRV8701_CAP_FAULT_INPUT) == 0U) {
+        return;
+    }
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+
+    if (active && (handle->irq.flags & DRV8701_IRQ_ARMED) != 0U) {
+        drv8701_latch_assertion(handle, timestamp_us);
+    } else if (!active && handle->irq.fault.active) {
+        handle->irq.fault.active = false;
+        handle->irq.fault.input_known = false;
+        handle->irq.flags |= DRV8701_IRQ_RELEASE;
+    }
+    port->ops.critical_exit(port->context, token);
+    drv8701_notify(handle);
+}
+
+/* =========================================================================
+ * API 24: drv8701_on_snsout
+ * ========================================================================= */
+
+void drv8701_on_snsout(drv8701_handle_t *handle, bool active, uint32_t timestamp_us)
+{
+    if (handle == NULL || !handle->runtime.initialized ||
+        (handle->runtime.capabilities & DRV8701_CAP_SNSOUT_INPUT) == 0U) {
+        return;
+    }
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+
+    if ((handle->irq.flags & DRV8701_IRQ_ARMED) != 0U) {
+        handle->irq.snsout_active = active;
+        handle->irq.snsout_timestamp_us = timestamp_us;
+        handle->irq.flags |= DRV8701_IRQ_SNS |
+                            (active ? DRV8701_IRQ_SNS_ASSERT : DRV8701_IRQ_SNS_RELEASE);
+    }
+    port->ops.critical_exit(port->context, token);
+    drv8701_notify(handle);
+}
+
+/* =========================================================================
+ * API 20: drv8701_process
+ * ========================================================================= */
+
+/* Copy and clear only deferred flags; keep the independent latch intact. */
+static uint32_t drv8701_consume_irq(drv8701_handle_t *handle)
+{
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+    const uint32_t flags = handle->irq.flags & ~DRV8701_IRQ_ARMED;
+
+    handle->irq.flags &= DRV8701_IRQ_ARMED;
+    handle->runtime.snapshot.fault = handle->irq.fault;
+    if ((flags & DRV8701_IRQ_SNS) != 0U) {
+        handle->runtime.snapshot.current_limiting = handle->irq.snsout_active;
+        handle->runtime.snapshot.current_limiting_known =
+            (handle->irq.flags & DRV8701_IRQ_ARMED) != 0U;
+    }
+    port->ops.critical_exit(port->context, token);
+    return flags;
+}
+
+/* Process latched fault before any time-based drive transition. */
+static drv8701_status_t drv8701_process_irq(drv8701_handle_t *handle)
+{
+    const uint32_t flags = drv8701_consume_irq(handle);
+    if ((flags & DRV8701_IRQ_RELEASE) != 0U) {
+        drv8701_mark(handle, DRV8701_EVENT_FAULT_RELEASED);
+    }
+    if ((flags & DRV8701_IRQ_SNS_ASSERT) != 0U) {
+        drv8701_mark(handle, DRV8701_EVENT_CURRENT_LIMIT_ASSERTED);
+    }
+    if ((flags & DRV8701_IRQ_SNS_RELEASE) != 0U) {
+        drv8701_mark(handle, DRV8701_EVENT_CURRENT_LIMIT_RELEASED);
+    }
+    if ((flags & DRV8701_IRQ_ASSERT) == 0U) {
+        return DRV8701_OK;
+    }
+    drv8701_mark(handle, DRV8701_EVENT_FAULT_ASSERTED);
+    if (handle->runtime.snapshot.state == DRV8701_STATE_ERROR ||
+        handle->runtime.snapshot.fault.disable_failed || !drv8701_quiesce_adc(handle)) {
+        return drv8701_lifecycle_error(handle);
+    }
+    drv8701_disabled(handle);
+    drv8701_change_state(handle, DRV8701_STATE_FAULT);
+    return DRV8701_ERROR_FAULT_ACTIVE;
+}
+
+/* Verify the actual fault pin after a wake guard under the same IRQ exclusion. */
+static drv8701_status_t drv8701_verify_wake(drv8701_handle_t *handle)
+{
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+    const bool monitored = (handle->runtime.capabilities & DRV8701_CAP_FAULT_INPUT) != 0U;
+    bool active = false;
+
+    if (monitored && port->ops.read_fault(port->context, &active) != DRV8701_PORT_OK) {
+        port->ops.critical_exit(port->context, token);
+        return drv8701_lifecycle_error(handle);
+    }
+    if (active) {
+        drv8701_latch_assertion(handle, port->ops.get_time_us(port->context));
+    }
+    if (active || (handle->irq.flags & DRV8701_IRQ_ASSERT) != 0U ||
+        handle->irq.fault.disable_failed) {
+        port->ops.critical_exit(port->context, token);
+        return drv8701_process_irq(handle);
+    }
+
+    handle->irq.fault.active = false;
+    handle->irq.fault.input_known = monitored;
+    handle->irq.fault.latched = false;
+    handle->runtime.snapshot.fault = handle->irq.fault;
+    port->ops.critical_exit(port->context, token);
+    return DRV8701_OK;
+}
+
+/* Complete wake only with neutral outputs and a verified fault input. */
+static drv8701_status_t drv8701_finish_wake(drv8701_handle_t *handle, bool recovery)
+{
+    const drv8701_status_t status = drv8701_verify_wake(handle);
+    if (status != DRV8701_OK) {
+        return status;
+    }
+    handle->runtime.snapshot.bridge = handle->config.model == DRV8701_MODEL_E ?
+        DRV8701_BRIDGE_BRAKE : DRV8701_BRIDGE_COAST;
+    handle->runtime.snapshot.analog_applied = true;
+    drv8701_change_state(handle, DRV8701_STATE_READY);
+    drv8701_mark(handle, DRV8701_EVENT_BRIDGE_CHANGED);
+    drv8701_mark(handle, recovery ? DRV8701_EVENT_FAULT_RECOVERED : DRV8701_EVENT_READY);
+    return DRV8701_OK;
+}
+
+/* Abort an overdue recovery without clearing its original fault latch. */
+static drv8701_status_t drv8701_recovery_timeout(drv8701_handle_t *handle)
+{
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+    handle->irq.flags &= ~DRV8701_IRQ_ARMED;
+    handle->irq.fault.input_known = false;
+    const bool ok = port->ops.force_disable(port->context) == DRV8701_PORT_OK;
+    port->ops.critical_exit(port->context, token);
+
+    if (!ok) {
+        return drv8701_lifecycle_error(handle);
+    }
+    drv8701_disabled(handle);
+    drv8701_change_state(handle, DRV8701_STATE_FAULT);
+    handle->runtime.snapshot.last_error = DRV8701_ERROR_TIMEOUT;
+    drv8701_mark(handle, DRV8701_EVENT_ERROR);
+    return DRV8701_ERROR_TIMEOUT;
+}
+
+/* Advance at most one recovery phase per call. */
+static drv8701_status_t drv8701_process_recovery(drv8701_handle_t *handle, uint32_t now)
+{
+    if (drv8701_due(now, handle->runtime.recovery_deadline_us) &&
+        !(handle->runtime.recovery_waking && now == handle->runtime.recovery_deadline_us &&
+          drv8701_due(now, handle->runtime.state_deadline_us))) {
+        return drv8701_recovery_timeout(handle);
+    }
+    if (!drv8701_due(now, handle->runtime.state_deadline_us)) {
+        return DRV8701_PENDING;
+    }
+    if (handle->runtime.recovery_waking) {
+        return drv8701_finish_wake(handle, true);
+    }
+    if ((handle->runtime.capabilities &
+         (DRV8701_CAP_VREF_CONTROL | DRV8701_CAP_IDRIVE_CONTROL)) != 0U) {
+        return drv8701_recovery_timeout(handle);
+    }
+    const drv8701_status_t status = drv8701_begin_wake(handle, true);
+    if (status == DRV8701_PENDING) {
+        handle->runtime.recovery_waking = true;
+    }
+    return status;
+}
+
+/* Sample nFAULT in READY as a fallback if an edge notification was lost. */
+static drv8701_status_t drv8701_poll_ready_fault(drv8701_handle_t *handle)
+{
+    if ((handle->runtime.capabilities & DRV8701_CAP_FAULT_INPUT) == 0U) {
+        return DRV8701_OK;
+    }
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+    bool active = false;
+    const drv8701_port_status_t status = port->ops.read_fault(port->context, &active);
+    if (status == DRV8701_PORT_OK && active &&
+        (handle->irq.flags & DRV8701_IRQ_ARMED) != 0U) {
+        drv8701_latch_assertion(handle, port->ops.get_time_us(port->context));
+    }
+    port->ops.critical_exit(port->context, token);
+    if (status != DRV8701_PORT_OK) {
+        return drv8701_lifecycle_error(handle);
+    }
+    return drv8701_process_irq(handle);
+}
+
+/* Advance lifecycle deadlines without blocking or trusting external timer delivery. */
+static drv8701_status_t drv8701_process_state(drv8701_handle_t *handle, uint32_t now)
+{
+    switch (handle->runtime.snapshot.state) {
+        case DRV8701_STATE_SLEEPING:
+            if (!drv8701_due(now, handle->runtime.state_deadline_us)) {
+                return DRV8701_PENDING;
+            }
+            drv8701_change_state(handle, DRV8701_STATE_SLEEP);
+            drv8701_mark(handle, DRV8701_EVENT_SLEEP_ENTERED);
+            return DRV8701_OK;
+        case DRV8701_STATE_WAKING:
+            return drv8701_due(now, handle->runtime.state_deadline_us) ?
+                   drv8701_finish_wake(handle, false) : DRV8701_PENDING;
+        case DRV8701_STATE_RECOVERING:
+            return drv8701_process_recovery(handle, now);
+        case DRV8701_STATE_FAULT:
+            return DRV8701_ERROR_FAULT_ACTIVE;
+        case DRV8701_STATE_ERROR:
+            return DRV8701_ERROR_PORT;
+        default:
+            return DRV8701_OK;
+    }
+}
+
+/* Complete an accepted reversal only after its neutral dwell. */
+static drv8701_status_t drv8701_process_reversal(drv8701_handle_t *handle, uint32_t now)
+{
+    if (!handle->runtime.snapshot.reversal_pending) {
+        return DRV8701_OK;
+    }
+    if (!drv8701_due(now, handle->runtime.reversal_deadline_us)) {
+        return DRV8701_PENDING;
+    }
+    const drv8701_status_t status = drv8701_apply_drive(handle,
+        handle->runtime.target_direction, handle->runtime.target_duty);
+    handle->runtime.snapshot.reversal_pending = false;
+    return status;
+}
+
+/* Deliver at most one callback per category; no unbounded queue drain. */
+static void drv8701_deliver(drv8701_handle_t *handle, uint32_t now)
+{
+#if DRV8701_CFG_ENABLE_CALLBACKS
+    const uint32_t flags = handle->runtime.notification_flags;
+    handle->runtime.notification_flags = 0U;
+    if (handle->config.callback == NULL) {
+        return;
+    }
+    for (unsigned int i = 0U; i <= (unsigned int)DRV8701_EVENT_ERROR; ++i) {
+        if ((flags & (UINT32_C(1) << i)) != 0U) {
+            const drv8701_event_t event = {
+                .type = (drv8701_event_type_t)i,
+                .timestamp_us = i == (unsigned int)DRV8701_EVENT_FAULT_ASSERTED ?
+                    handle->runtime.snapshot.fault.timestamp_us : now,
+                .status = i == (unsigned int)DRV8701_EVENT_ERROR ?
+                    handle->runtime.snapshot.last_error : DRV8701_OK
+            };
+            handle->config.callback(handle, &event, handle->config.user_context);
+        }
+    }
+#else
+    (void)handle;
+    (void)now;
+#endif
+}
+
+drv8701_status_t drv8701_process(drv8701_handle_t *handle, uint32_t now_us)
+{
+    const drv8701_status_t admission = drv8701_owner(handle);
+    if (admission != DRV8701_OK) {
+        return admission;
+    }
+    handle->runtime.processing = true;
+    drv8701_status_t result = drv8701_process_irq(handle);
+    if (result == DRV8701_OK) {
+        result = drv8701_process_state(handle, now_us);
+    }
+    if (result == DRV8701_OK && handle->runtime.snapshot.state == DRV8701_STATE_READY) {
+        result = drv8701_poll_ready_fault(handle);
+        if (result == DRV8701_OK) {
+            result = drv8701_process_reversal(handle, now_us);
+        }
+    }
+    drv8701_deliver(handle, now_us);
+    handle->runtime.processing = false;
+    return result;
 }

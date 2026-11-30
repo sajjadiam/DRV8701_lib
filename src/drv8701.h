@@ -118,7 +118,7 @@ typedef enum {
 /** @brief Borrowed notification; use snapshot for associated latest data. */
 typedef struct {
     drv8701_event_type_t type; /**< Category. */
-    drv8701_time_t timestamp_us; /**< Observation or transition time. */
+    drv8701_time_t timestamp_us; /**< Processing time, except fault assertion uses observation time. */
     drv8701_status_t status; /**< Result associated with notification. */
 } drv8701_event_t;
 /**
@@ -331,6 +331,10 @@ drv8701_status_t drv8701_sleep(drv8701_handle_t *handle);
  *
  * @pre The driver is asleep or already ready and no fault latch prevents wake-up.
  * @note Execution context: serialized owner only; never from an ISR or a driver callback.
+ * @note This development increment rejects adjustable VREF/IDRIVE boards until
+ *     their wake-time restoration is implemented.
+ * @retval DRV8701_ERROR_UNSUPPORTED Adjustable analog wake restoration is not implemented yet.
+
  * @see drv8701_sleep(), drv8701_process(), drv8701_recover()
  */
 drv8701_status_t drv8701_wake_up(drv8701_handle_t *handle);

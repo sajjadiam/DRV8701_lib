@@ -12,6 +12,9 @@ typedef struct {
     bool awake;
     bool fail_init;
     bool fail_apply;
+    bool fault_active;
+    unsigned int callbacks;
+    drv8701_handle_t *handle;
     drv8701_bridge_output_t output;
 } mock_t;
 
@@ -44,7 +47,6 @@ static drv8701_port_status_t mock_sleep(void *context, bool awake)
 static drv8701_port_status_t mock_apply(void *context, const drv8701_bridge_output_t *output)
 {
     mock_t *mock = context;
-    assert(!mock->awake);
     mock->output = *output;
     return mock->fail_apply ? DRV8701_PORT_ERROR : DRV8701_PORT_OK;
 }
@@ -61,8 +63,7 @@ static drv8701_port_status_t mock_disable(void *context)
 /* Return a healthy mock input. */
 static drv8701_port_status_t mock_fault(void *context, bool *active)
 {
-    (void)context;
-    *active = false;
+    *active = ((mock_t *)context)->fault_active;
     return DRV8701_PORT_OK;
 }
 
@@ -202,11 +203,171 @@ static void test_port_error(void)
     assert(drv8701_deinit(&handle) == DRV8701_OK);
 }
 
+/* Advance the mock clock and run one owner pass. */
+static drv8701_status_t step(drv8701_handle_t *handle, mock_t *mock, uint32_t delta)
+{
+    mock->now += delta;
+    return drv8701_process(handle, mock->now);
+}
+
+/* Verify sleep/wake boundaries without depending on an external timer event. */
+static void ready(drv8701_handle_t *handle, mock_t *mock, const drv8701_config_t *config)
+{
+    assert(drv8701_init(handle, config) == DRV8701_PENDING);
+    assert(step(handle, mock, 99U) == DRV8701_PENDING);
+    assert(step(handle, mock, 1U) == DRV8701_OK);
+    assert(drv8701_wake_up(handle) == DRV8701_PENDING);
+    assert(step(handle, mock, 999U) == DRV8701_PENDING);
+    assert(drv8701_drive(handle, DRV8701_DIRECTION_FORWARD, 5000U) ==
+           DRV8701_ERROR_INVALID_STATE);
+    assert(step(handle, mock, 1U) == DRV8701_OK);
+    assert(handle->runtime.snapshot.state == DRV8701_STATE_READY);
+}
+
+/* Decode a physical PWM mode at its active or inactive interval. */
+static unsigned int level(drv8701_pin_mode_t pin, bool active)
+{
+    switch (pin) {
+        case DRV8701_PIN_LOW: return 0U;
+        case DRV8701_PIN_HIGH: return 1U;
+        case DRV8701_PIN_PWM_ACTIVE_HIGH: return active ? 1U : 0U;
+        case DRV8701_PIN_PWM_ACTIVE_LOW: return active ? 0U : 1U;
+        default: assert(false); return 0U;
+    }
+}
+
+/* Check both PWM intervals and physical duty endpoints. */
+static void test_pair(
+    drv8701_handle_t *handle,
+    mock_t *mock,
+    drv8701_direction_t direction,
+    unsigned int drive_pair
+)
+{
+    const unsigned int inactive = handle->runtime.snapshot.pwm_mode ==
+        DRV8701_PWM_DRIVE_COAST ? 0U :
+        (handle->config.model == DRV8701_MODEL_P ? 3U : (drive_pair & 2U));
+    assert(drv8701_drive(handle, direction, 5000U) == DRV8701_OK);
+    assert(2U * level(mock->output.pin1, true) + level(mock->output.pin2, true) ==
+           drive_pair);
+    assert(2U * level(mock->output.pin1, false) + level(mock->output.pin2, false) ==
+           inactive);
+    assert(drv8701_set_duty(handle, 0U) == DRV8701_OK);
+    assert(2U * level(mock->output.pin1, true) + level(mock->output.pin2, true) ==
+           inactive);
+    assert(drv8701_set_duty(handle, 10000U) == DRV8701_OK);
+    assert(2U * level(mock->output.pin1, false) + level(mock->output.pin2, false) ==
+           drive_pair);
+}
+
+/* Cover every valid variant/topology/mode, direction and duty endpoint. */
+static void test_bridge(void)
+{
+    for (unsigned int m = 0U; m < 2U; ++m) {
+        for (unsigned int b = 0U; b < 2U; ++b) {
+            for (unsigned int mode = 0U; mode <= m; ++mode) {
+                mock_t mock = {0};
+                drv8701_port_t port = make_port(&mock);
+                drv8701_config_t config = make_config(&port);
+                drv8701_handle_t handle = {0};
+                config.model = (drv8701_model_t)m;
+                config.topology = (drv8701_topology_t)b;
+                config.pwm.mode = (drv8701_pwm_mode_t)mode;
+
+                ready(&handle, &mock, &config);
+                test_pair(&handle, &mock, DRV8701_DIRECTION_FORWARD,
+                          b != 0U ? 1U : (m == 0U ? 3U : 2U));
+                if (b == 0U) {
+                    assert(drv8701_drive(&handle, DRV8701_DIRECTION_REVERSE, 5000U) ==
+                           DRV8701_PENDING);
+                    assert(step(&handle, &mock, 99U) == DRV8701_PENDING);
+                    assert(step(&handle, &mock, 1U) == DRV8701_OK);
+                    test_pair(&handle, &mock, DRV8701_DIRECTION_REVERSE, 1U);
+                } else {
+                    assert(drv8701_drive(&handle, DRV8701_DIRECTION_REVERSE, 5000U) ==
+                           DRV8701_ERROR_UNSUPPORTED);
+                }
+                assert(drv8701_brake(&handle) == DRV8701_OK);
+                assert(drv8701_set_duty(&handle, 5000U) == DRV8701_ERROR_INVALID_STATE);
+                assert(drv8701_coast(&handle) ==
+                       (m == 0U ? DRV8701_ERROR_UNSUPPORTED : DRV8701_OK));
+                assert(drv8701_deinit(&handle) == DRV8701_OK);
+            }
+        }
+    }
+}
+
+/* Ensure fault IRQ inhibits before process, including during a pending reversal. */
+static void test_fault_recovery(void)
+{
+    mock_t mock = {0};
+    drv8701_port_t port = make_port(&mock);
+    drv8701_config_t config = make_config(&port);
+    drv8701_handle_t handle = {0};
+    ready(&handle, &mock, &config);
+    assert(drv8701_drive(&handle, DRV8701_DIRECTION_FORWARD, 5000U) == DRV8701_OK);
+    assert(drv8701_drive(&handle, DRV8701_DIRECTION_REVERSE, 5000U) == DRV8701_PENDING);
+    mock.fault_active = true;
+    drv8701_on_fault(&handle, true, mock.now);
+    assert(!mock.awake && mock.inhibits == 1U);
+    assert(drv8701_drive(&handle, DRV8701_DIRECTION_FORWARD, 5000U) ==
+           DRV8701_ERROR_FAULT_ACTIVE);
+    assert(drv8701_has_pending(&handle));
+    assert(step(&handle, &mock, 100U) == DRV8701_ERROR_FAULT_ACTIVE);
+    mock.fault_active = false;
+    drv8701_on_fault(&handle, false, mock.now);
+    assert(drv8701_recover(&handle) == DRV8701_PENDING);
+    assert(step(&handle, &mock, 100U) == DRV8701_PENDING);
+    assert(step(&handle, &mock, 1000U) == DRV8701_OK);
+    assert(handle.runtime.snapshot.bridge == DRV8701_BRIDGE_BRAKE);
+    assert(!handle.runtime.snapshot.reversal_pending);
+    assert(!handle.irq.fault.latched);
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+}
+
+/* Verify wake rejects a fault even when no GPIO edge reached the owner. */
+static void test_wake_fault(void)
+{
+    mock_t mock = {0};
+    drv8701_port_t port = make_port(&mock);
+    drv8701_config_t config = make_config(&port);
+    drv8701_handle_t handle = {0};
+    assert(drv8701_init(&handle, &config) == DRV8701_PENDING);
+    assert(step(&handle, &mock, 100U) == DRV8701_OK);
+    assert(drv8701_wake_up(&handle) == DRV8701_PENDING);
+    mock.fault_active = true;
+    assert(step(&handle, &mock, 1000U) == DRV8701_ERROR_FAULT_ACTIVE);
+    assert(!mock.awake && handle.irq.fault.latched);
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+}
+
+/* Confirm real wake timing and deadlines across uint32_t wraparound. */
+static void test_deadline_wrap(void)
+{
+    mock_t mock = {.now = UINT32_MAX - 49U};
+    drv8701_port_t port = make_port(&mock);
+    drv8701_config_t config = make_config(&port);
+    drv8701_handle_t handle = {0};
+    uint32_t deadline = 0U;
+
+    assert(drv8701_init(&handle, &config) == DRV8701_PENDING);
+    assert(drv8701_next_deadline(&handle, &deadline) && deadline == 50U);
+    assert(step(&handle, &mock, 99U) == DRV8701_PENDING);
+    assert(!drv8701_has_pending(&handle));
+    assert(step(&handle, &mock, 1U) == DRV8701_OK);
+    assert(!drv8701_next_deadline(&handle, &deadline));
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+}
+
 int main(void)
 {
     test_valid_init();
     test_invalid_config();
     test_half_bridge_pwm();
     test_port_error();
+    test_bridge();
+    test_fault_recovery();
+    test_wake_fault();
+    test_deadline_wrap();
     return 0;
 }

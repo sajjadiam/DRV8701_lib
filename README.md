@@ -4,7 +4,7 @@
 
 A portable, non-blocking, event-driven-ready, scheduler-independent C11 driver for the Texas Instruments **DRV8701E** (PH/EN) and **DRV8701P** (IN1/IN2) external-MOSFET brushed-DC motor gate drivers.
 
-> **Status:** Initial implementation increment: only `drv8701_init()` and `drv8701_deinit()` are implemented. Other declared APIs are not linked yet; do not use this revision to drive a motor. Hardware validation pending.
+> **Status:** Second implementation increment: 19 of 25 APIs implemented, including lifecycle, fixed-analog wake, bridge/PWM, fault/recovery, diagnostics and scheduling. The six analog/current APIs are not linked yet. Adjustable VREF/IDRIVE wake is rejected until analog restoration is implemented. This is not a hardware-validated release.
 
 ## Goals
 
@@ -98,14 +98,14 @@ All core C source and header files reside together in `src/`; no separate `inclu
 - SO current readout requires ADC support and board-specific sense resistance, analog scaling, timing and calibration; avoid claiming current sign or validity where the datasheet does not guarantee them.
 - SNSOUT indicates current-chopping threshold activity and is **not interchangeable with nFAULT**.
 
-## First host test
+## Host tests
 
 ```sh
 cc -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror -Isrc src/drv8701.c tests/test_lifecycle.c -o test_lifecycle
 ./test_lifecycle
 ```
 
-The fixture is single-threaded; it does not validate real interrupt races or electrical behavior. A port must support safe inhibit and cleanup after an unsuccessful resource claim, and must keep its safety operations usable until successful deinit. The initial increment does not implement ISR notifications or process; do not enable motion or wire asynchronous notifications to it yet.
+The fixture is single-threaded; it does not validate real interrupt races or electrical behavior. A port must support safe inhibit and cleanup after an unsuccessful resource claim, and must keep its safety operations usable until successful deinit. The second increment supports fixed analog hardware only. Fault notification must be connected to a properly qualified ISR; the port must guarantee that force_disable dominates racing output writes. The fixture does not validate interrupt latency, hardware protection, or motor safety. Do not operate power hardware until the port and electrical behavior are verified.
 
 ## Implementation milestones
 
