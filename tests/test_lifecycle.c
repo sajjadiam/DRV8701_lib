@@ -15,6 +15,11 @@ typedef struct {
     bool fault_active;
     unsigned int callbacks;
     drv8701_handle_t *handle;
+    uint32_t adc_token;
+    uint32_t vref_uv;
+    drv8701_idrive_t idrive;
+    unsigned int adc_cancel_count;
+    bool analog_busy;
     drv8701_bridge_output_t output;
 } mock_t;
 
@@ -359,6 +364,149 @@ static void test_deadline_wrap(void)
     assert(drv8701_deinit(&handle) == DRV8701_OK);
 }
 
+
+#if DRV8701_CFG_ENABLE_VREF_CONTROL
+/* Mock a stable DAC output or a side-effect-free BUSY response. */
+static drv8701_port_status_t mock_vref(void *context, uint32_t uv)
+{
+    mock_t *mock = context;
+    if (mock->analog_busy) {
+        return DRV8701_PORT_BUSY;
+    }
+    mock->vref_uv = uv;
+    return DRV8701_PORT_OK;
+}
+
+/* Verify TI example, limits and wake restoration with a delayed DAC. */
+static void test_vref(void)
+{
+    mock_t mock = {0};
+    drv8701_port_t port = make_port(&mock);
+    port.capabilities |= DRV8701_CAP_VREF_CONTROL;
+    port.ops.write_vref = mock_vref;
+    drv8701_config_t config = make_config(&port);
+    config.current = (drv8701_current_config_t){
+        .shunt_uohm = 50000U, .amplifier_gain_milli = 20000U,
+        .amplifier_offset_uv = 50000, .initial_vref_uv = 3300000U,
+        .max_vref_uv = 4000000U, .max_current_ma = 3500U
+    };
+    drv8701_handle_t handle = {0};
+    assert(drv8701_init(&handle, &config) == DRV8701_PENDING);
+    assert(step(&handle, &mock, 100U) == DRV8701_OK);
+    assert(drv8701_wake_up(&handle) == DRV8701_PENDING);
+    mock.analog_busy = true;
+    assert(step(&handle, &mock, 1000U) == DRV8701_PENDING);
+    assert(handle.runtime.snapshot.state == DRV8701_STATE_WAKING);
+    mock.analog_busy = false;
+    assert(step(&handle, &mock, 100U) == DRV8701_OK);
+    assert(mock.vref_uv == 3300000U);
+    assert(drv8701_set_current_limit(&handle, 3250U) == DRV8701_OK);
+    assert(mock.vref_uv == 3300000U);
+    assert(drv8701_set_current_limit(&handle, 1000U) == DRV8701_OK);
+    assert(mock.vref_uv == 1050000U);
+    assert(drv8701_set_current_limit(&handle, 3501U) == DRV8701_ERROR_OUT_OF_RANGE);
+    assert(drv8701_set_vref(&handle, 4000000U) == DRV8701_ERROR_OUT_OF_RANGE);
+    assert(drv8701_set_vref(&handle, 299999U) == DRV8701_ERROR_OUT_OF_RANGE);
+    assert(drv8701_sleep(&handle) == DRV8701_PENDING);
+    assert(step(&handle, &mock, 100U) == DRV8701_OK);
+    mock.vref_uv = 0U;
+    assert(drv8701_wake_up(&handle) == DRV8701_PENDING);
+    assert(step(&handle, &mock, 1000U) == DRV8701_OK);
+    assert(mock.vref_uv == 1050000U);
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+}
+#endif
+
+#if DRV8701_CFG_ENABLE_IDRIVE_CONTROL
+/* Record a gate strength selected by external hardware. */
+static drv8701_port_status_t mock_idrive(void *context, drv8701_idrive_t level_value)
+{
+    ((mock_t *)context)->idrive = level_value;
+    return DRV8701_PORT_OK;
+}
+
+/* Verify approved mask, wake setting and rejection during active drive. */
+static void test_idrive(void)
+{
+    mock_t mock = {0};
+    drv8701_port_t port = make_port(&mock);
+    port.capabilities |= DRV8701_CAP_IDRIVE_CONTROL;
+    port.ops.write_idrive = mock_idrive;
+    drv8701_config_t config = make_config(&port);
+    config.gate.initial_level = DRV8701_IDRIVE_25MA;
+    config.gate.allowed_levels = UINT32_C(0x0C);
+    drv8701_handle_t handle = {0};
+    ready(&handle, &mock, &config);
+    assert(mock.idrive == DRV8701_IDRIVE_25MA);
+    assert(drv8701_set_idrive(&handle, DRV8701_IDRIVE_100MA) == DRV8701_OK);
+    assert(mock.idrive == DRV8701_IDRIVE_100MA);
+    assert(drv8701_set_idrive(&handle, DRV8701_IDRIVE_150MA) == DRV8701_ERROR_OUT_OF_RANGE);
+    assert(drv8701_drive(&handle, DRV8701_DIRECTION_FORWARD, 5000U) == DRV8701_OK);
+    assert(drv8701_set_idrive(&handle, DRV8701_IDRIVE_25MA) == DRV8701_ERROR_INVALID_STATE);
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+}
+#endif
+
+#if DRV8701_CFG_ENABLE_CURRENT_SENSE
+/* Accept a conversion and retain its token for the completion fixture. */
+static drv8701_port_status_t mock_adc_start(void *context, uint32_t request_id)
+{
+    ((mock_t *)context)->adc_token = request_id;
+    return DRV8701_PORT_PENDING;
+}
+
+/* Quiesce the mock ADC without waiting. */
+static drv8701_port_status_t mock_adc_cancel(void *context)
+{
+    ((mock_t *)context)->adc_cancel_count++;
+    return DRV8701_PORT_OK;
+}
+
+/* Check sample qualification, stale token rejection, timeout and late owner service. */
+static void test_adc(void)
+{
+    mock_t mock = {0};
+    drv8701_port_t port = make_port(&mock);
+    port.capabilities |= DRV8701_CAP_CURRENT_SENSE;
+    port.ops.start_adc = mock_adc_start;
+    port.ops.cancel_adc = mock_adc_cancel;
+    drv8701_config_t config = make_config(&port);
+    config.current.shunt_uohm = 50000U;
+    config.current.amplifier_gain_milli = 20000U;
+    config.current.amplifier_offset_uv = 50000;
+    config.timing.adc_timeout_us = 200U;
+    drv8701_handle_t handle = {0};
+    drv8701_current_sample_t sample = {0};
+    ready(&handle, &mock, &config);
+    assert(drv8701_get_current(&handle, &sample) == DRV8701_ERROR_NO_DATA);
+    assert(drv8701_drive(&handle, DRV8701_DIRECTION_FORWARD, 5000U) == DRV8701_OK);
+    assert(drv8701_request_current(&handle) == DRV8701_PENDING);
+    assert(drv8701_request_current(&handle) == DRV8701_ERROR_BUSY);
+    drv8701_adc_sample_t raw = {
+        .request_id = mock.adc_token - 1U, .timestamp_us = mock.now + 100U,
+        .voltage_uv = 3300000U, .drive_window_valid = true
+    };
+    drv8701_on_adc(&handle, &raw);
+    assert(step(&handle, &mock, 100U) == DRV8701_PENDING);
+    raw.request_id = mock.adc_token;
+    drv8701_on_adc(&handle, &raw);
+    assert(step(&handle, &mock, 200U) == DRV8701_OK);
+    assert(drv8701_get_current(&handle, &sample) == DRV8701_OK);
+    assert(sample.valid && sample.current_ma == 3250U);
+    assert(drv8701_request_current(&handle) == DRV8701_PENDING);
+    raw.request_id = mock.adc_token;
+    raw.timestamp_us = mock.now;
+    raw.drive_window_valid = false;
+    drv8701_on_adc(&handle, &raw);
+    assert(step(&handle, &mock, 1U) == DRV8701_OK);
+    assert(drv8701_get_current(&handle, &sample) == DRV8701_OK && !sample.valid);
+    assert(drv8701_request_current(&handle) == DRV8701_PENDING);
+    assert(step(&handle, &mock, 200U) == DRV8701_ERROR_TIMEOUT);
+    assert(mock.adc_cancel_count == 1U);
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+}
+#endif
+
 int main(void)
 {
     test_valid_init();
@@ -369,5 +517,14 @@ int main(void)
     test_fault_recovery();
     test_wake_fault();
     test_deadline_wrap();
+#if DRV8701_CFG_ENABLE_VREF_CONTROL
+    test_vref();
+#endif
+#if DRV8701_CFG_ENABLE_IDRIVE_CONTROL
+    test_idrive();
+#endif
+#if DRV8701_CFG_ENABLE_CURRENT_SENSE
+    test_adc();
+#endif
     return 0;
 }

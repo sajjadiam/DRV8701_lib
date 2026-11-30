@@ -4,7 +4,7 @@
 
 A portable, non-blocking, event-driven-ready, scheduler-independent C11 driver for the Texas Instruments **DRV8701E** (PH/EN) and **DRV8701P** (IN1/IN2) external-MOSFET brushed-DC motor gate drivers.
 
-> **Status:** Second implementation increment: 19 of 25 APIs implemented, including lifecycle, fixed-analog wake, bridge/PWM, fault/recovery, diagnostics and scheduling. The six analog/current APIs are not linked yet. Adjustable VREF/IDRIVE wake is rejected until analog restoration is implemented. This is not a hardware-validated release.
+> **Status:** All 25 public APIs have initial implementations. Host tests and hardware validation are required; not a production-qualified release.
 
 ## Goals
 
@@ -64,7 +64,7 @@ docs/ARCHITECTURE.md       Behavioral specification
 docs/CODING_GUIDELINES.md  Mandatory C11 / Doxygen conventions
 ```
 
-All core C source and header files reside together in `src/`; no separate `include/` directory is used. All tests, mocks and fixtures belong under `tests/`. Directories are initialized with `.gitkeep`; the three headers and first lifecycle implementation exist.
+All core C source and header files reside together in `src/`; no separate `include/` directory is used. All tests, mocks and fixtures belong under `tests/`. Directories are initialized with `.gitkeep`; the headers, core implementation and host tests exist.
 
 ## Non-blocking, scheduler-independent contract
 
@@ -105,7 +105,7 @@ cc -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror -Isr
 ./test_lifecycle
 ```
 
-The fixture is single-threaded; it does not validate real interrupt races or electrical behavior. A port must support safe inhibit and cleanup after an unsuccessful resource claim, and must keep its safety operations usable until successful deinit. The second increment supports fixed analog hardware only. Fault notification must be connected to a properly qualified ISR; the port must guarantee that force_disable dominates racing output writes. The fixture does not validate interrupt latency, hardware protection, or motor safety. Do not operate power hardware until the port and electrical behavior are verified.
+The fixture is single-threaded; it does not validate real interrupt races or electrical behavior. A port must support safe inhibit and cleanup after an unsuccessful resource claim, and must keep its safety operations usable until successful deinit. The core supports fixed and adjustable analog hardware. Adjustable targets are restored before READY; BUSY is retried within the configured wake/recovery timeout. SO samples are valid only in a port-qualified shunt conduction window. ADC timeout retains the last historical sample; check its timestamp and validity. Fault notification must be connected to a properly qualified ISR; the port must guarantee that force_disable dominates racing output writes. The fixture does not validate interrupt latency, hardware protection, or motor safety. Do not operate power hardware until the port and electrical behavior are verified.
 
 ## Implementation milestones
 

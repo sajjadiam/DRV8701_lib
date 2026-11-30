@@ -20,6 +20,9 @@
 #define DRV8701_IRQ_SNS_ASSERT UINT32_C(16)
 #define DRV8701_IRQ_SNS_RELEASE UINT32_C(32)
 #define DRV8701_DRIVE_HISTORY UINT32_C(1)
+#define DRV8701_IRQ_ADC UINT32_C(64)
+#define DRV8701_ANALOG_RETRY_US UINT32_C(100)
+#define DRV8701_CURRENT_SCALE UINT64_C(1000000)
 
 _Static_assert(DRV8701_DUTY_MAX <= UINT16_MAX, "Duty must fit uint16_t");
 _Static_assert(DRV8701_EVENT_ERROR < 32, "Notification flags must fit uint32_t");
@@ -206,6 +209,30 @@ static bool drv8701_timing_valid(const drv8701_timing_config_t *timing, uint32_t
            timing->recovery_timeout_us - timing->sleep_us >= timing->wakeup_us;
 }
 
+/* Return the fixed-point product of amplifier gain and shunt resistance. */
+static uint64_t drv8701_sense_product(const drv8701_current_config_t *current)
+{
+    return (uint64_t)current->shunt_uohm * current->amplifier_gain_milli;
+}
+
+/* Verify the nominal threshold without overflowing a 64-bit multiplication. */
+static bool drv8701_vref_valid(const drv8701_current_config_t *current, uint32_t uv)
+{
+    const int64_t delta = (int64_t)uv - current->amplifier_offset_uv;
+    const uint64_t product = drv8701_sense_product(current);
+
+    if (uv < DRV8701_VREF_MIN_UV || uv > current->max_vref_uv ||
+        delta <= 0 || product == 0U || current->max_current_ma == 0U) {
+        return false;
+    }
+
+    const uint64_t numerator = (uint64_t)delta * DRV8701_CURRENT_SCALE;
+    /* numerator fits uint64_t even for the full uint32_t/int32_t input range. */
+    const uint64_t quotient = numerator / product;
+    return quotient < current->max_current_ma ||
+           (quotient == current->max_current_ma && numerator % product == 0U);
+}
+
 /* Validate calibration only for features which need it; fixed boards may omit it. */
 static bool drv8701_current_valid(const drv8701_current_config_t *current, uint32_t caps)
 {
@@ -216,9 +243,7 @@ static bool drv8701_current_valid(const drv8701_current_config_t *current, uint3
         return false;
     }
     if ((caps & DRV8701_CAP_VREF_CONTROL) != 0U) {
-        return current->initial_vref_uv >= DRV8701_VREF_MIN_UV &&
-               current->initial_vref_uv <= current->max_vref_uv &&
-               current->max_current_ma != 0U;
+        return drv8701_vref_valid(current, current->initial_vref_uv);
     }
     return current->max_vref_uv == 0U || current->initial_vref_uv <= current->max_vref_uv;
 }
@@ -364,7 +389,10 @@ static bool drv8701_quiesce_adc(drv8701_handle_t *handle)
         port->ops.cancel_adc(port->context) != DRV8701_PORT_OK) {
         return false;
     }
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
     handle->adc_pending = false;
+    handle->irq.flags &= ~DRV8701_IRQ_ADC;
+    port->ops.critical_exit(port->context, token);
 #else
     (void)handle;
 #endif
@@ -530,6 +558,8 @@ static drv8701_status_t drv8701_begin_wake(drv8701_handle_t *handle, bool recove
         return drv8701_lifecycle_error(handle);
     }
 
+    handle->runtime.vref_restored = false;
+    handle->runtime.idrive_restored = false;
     handle->runtime.state_deadline_us = port->ops.get_time_us(port->context) +
                                         handle->config.timing.wakeup_us;
     return DRV8701_PENDING;
@@ -554,15 +584,12 @@ drv8701_status_t drv8701_wake_up(drv8701_handle_t *handle)
         return DRV8701_ERROR_INVALID_STATE;
     }
 
-    /* This increment supports fixed analog hardware; do not enable an
-     * adjustable board until its wake-time analog restoration is implemented. */
-    if ((handle->runtime.capabilities &
-         (DRV8701_CAP_VREF_CONTROL | DRV8701_CAP_IDRIVE_CONTROL)) != 0U) {
-        return DRV8701_ERROR_UNSUPPORTED;
-    }
-
     const drv8701_status_t result = drv8701_begin_wake(handle, false);
     if (result == DRV8701_PENDING) {
+        const drv8701_port_t *port = handle->config.port;
+        handle->runtime.recovery_deadline_us = port->ops.get_time_us(port->context) +
+                                              handle->config.timing.recovery_timeout_us;
+        handle->runtime.snapshot.analog_applied = false;
         drv8701_change_state(handle, DRV8701_STATE_WAKING);
         drv8701_notify(handle);
     }
@@ -922,6 +949,259 @@ drv8701_status_t drv8701_set_pwm_mode(drv8701_handle_t *handle, drv8701_pwm_mode
     return DRV8701_OK;
 }
 
+
+/* =========================================================================
+ * API 11: drv8701_set_current_limit
+ * =========================================================================
+ * TI SLVSCX5B section 7.3.3, equation 1.
+ */
+
+#if DRV8701_CFG_ENABLE_VREF_CONTROL
+/* Compute VREF conservatively by rounding the nominal threshold down. */
+static bool drv8701_current_to_vref(
+    const drv8701_current_config_t *current,
+    uint32_t ma,
+    uint32_t *uv
+)
+{
+    const uint64_t product = drv8701_sense_product(current);
+    if (ma == 0U || ma > current->max_current_ma || product == 0U ||
+        product > UINT64_MAX / ma) {
+        return false;
+    }
+    const uint64_t delta = (product * ma) / DRV8701_CURRENT_SCALE;
+    if (delta > (uint64_t)INT64_MAX - (uint64_t)INT32_MAX) {
+        return false;
+    }
+    const int64_t target = (int64_t)delta + current->amplifier_offset_uv;
+    if (target < 0 || target > (int64_t)UINT32_MAX ||
+        !drv8701_vref_valid(current, (uint32_t)target)) {
+        return false;
+    }
+    *uv = (uint32_t)target;
+    return true;
+}
+#endif
+
+drv8701_status_t drv8701_set_current_limit(drv8701_handle_t *handle, uint32_t current_ma)
+{
+    const drv8701_status_t status = drv8701_owner(handle);
+    if (status != DRV8701_OK) {
+        return status;
+    }
+#if DRV8701_CFG_ENABLE_VREF_CONTROL
+    if ((handle->runtime.capabilities & DRV8701_CAP_VREF_CONTROL) == 0U) {
+        return DRV8701_ERROR_UNSUPPORTED;
+    }
+    uint32_t uv = 0U;
+    if (!drv8701_current_to_vref(&handle->config.current, current_ma, &uv)) {
+        return DRV8701_ERROR_OUT_OF_RANGE;
+    }
+    return drv8701_set_vref(handle, uv);
+#else
+    (void)current_ma;
+    return DRV8701_ERROR_UNSUPPORTED;
+#endif
+}
+
+/* =========================================================================
+ * API 12: drv8701_set_vref
+ * ========================================================================= */
+
+#if DRV8701_CFG_ENABLE_VREF_CONTROL || DRV8701_CFG_ENABLE_IDRIVE_CONTROL
+/* Require a non-driving READY instance for an analog configuration change. */
+static drv8701_status_t drv8701_analog_ready(const drv8701_handle_t *handle)
+{
+    const drv8701_status_t status = drv8701_ready(handle);
+    return status == DRV8701_OK ? drv8701_configurable(handle) : status;
+}
+
+/* Translate a port analog result without treating BUSY as an applied change. */
+static drv8701_status_t drv8701_analog_result(
+    drv8701_handle_t *handle,
+    drv8701_port_status_t status
+)
+{
+    if (status == DRV8701_PORT_BUSY) {
+        return DRV8701_ERROR_BUSY;
+    }
+    if (status != DRV8701_PORT_OK) {
+        return drv8701_lifecycle_error(handle);
+    }
+    return drv8701_fault_copy(handle).latched ? DRV8701_ERROR_FAULT_ACTIVE : DRV8701_OK;
+}
+#endif
+
+drv8701_status_t drv8701_set_vref(drv8701_handle_t *handle, uint32_t voltage_uv)
+{
+    const drv8701_status_t owner = drv8701_owner(handle);
+    if (owner != DRV8701_OK) {
+        return owner;
+    }
+#if DRV8701_CFG_ENABLE_VREF_CONTROL
+    if ((handle->runtime.capabilities & DRV8701_CAP_VREF_CONTROL) == 0U) {
+        return DRV8701_ERROR_UNSUPPORTED;
+    }
+    const drv8701_status_t admission = drv8701_analog_ready(handle);
+    if (admission != DRV8701_OK) {
+        return admission;
+    }
+    if (!drv8701_vref_valid(&handle->config.current, voltage_uv)) {
+        return DRV8701_ERROR_OUT_OF_RANGE;
+    }
+
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+    const drv8701_port_status_t status = handle->irq.fault.latched ? DRV8701_PORT_BUSY :
+        port->ops.write_vref(port->context, voltage_uv);
+    port->ops.critical_exit(port->context, token);
+    const drv8701_status_t result = drv8701_analog_result(handle, status);
+    if (result == DRV8701_OK) {
+        handle->runtime.snapshot.vref_uv = voltage_uv;
+        drv8701_mark(handle, DRV8701_EVENT_CURRENT_LIMIT_CHANGED);
+        drv8701_notify(handle);
+    }
+    return result;
+#else
+    (void)voltage_uv;
+    return DRV8701_ERROR_UNSUPPORTED;
+#endif
+}
+
+/* =========================================================================
+ * API 13: drv8701_set_idrive
+ * =========================================================================
+ * TI SLVSCX5B section 7.3.6, table 5.
+ */
+
+drv8701_status_t drv8701_set_idrive(drv8701_handle_t *handle, drv8701_idrive_t idrive)
+{
+    const drv8701_status_t owner = drv8701_owner(handle);
+    if (owner != DRV8701_OK) {
+        return owner;
+    }
+#if DRV8701_CFG_ENABLE_IDRIVE_CONTROL
+    if ((handle->runtime.capabilities & DRV8701_CAP_IDRIVE_CONTROL) == 0U) {
+        return DRV8701_ERROR_UNSUPPORTED;
+    }
+    if ((unsigned int)idrive > (unsigned int)DRV8701_IDRIVE_150MA) {
+        return DRV8701_ERROR_INVALID_ARG;
+    }
+    if ((handle->config.gate.allowed_levels &
+         (UINT32_C(1) << (unsigned int)idrive)) == 0U) {
+        return DRV8701_ERROR_OUT_OF_RANGE;
+    }
+    const drv8701_status_t admission = drv8701_analog_ready(handle);
+    if (admission != DRV8701_OK) {
+        return admission;
+    }
+
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+    const drv8701_port_status_t status = handle->irq.fault.latched ? DRV8701_PORT_BUSY :
+        port->ops.write_idrive(port->context, idrive);
+    port->ops.critical_exit(port->context, token);
+    const drv8701_status_t result = drv8701_analog_result(handle, status);
+    if (result == DRV8701_OK) {
+        handle->runtime.snapshot.idrive = idrive;
+        drv8701_mark(handle, DRV8701_EVENT_IDRIVE_CHANGED);
+        drv8701_notify(handle);
+    }
+    return result;
+#else
+    (void)idrive;
+    return DRV8701_ERROR_UNSUPPORTED;
+#endif
+}
+
+/* =========================================================================
+ * API 14: drv8701_request_current
+ * ========================================================================= */
+
+#if DRV8701_CFG_ENABLE_CURRENT_SENSE
+/* Reserve an acquisition token before arming hardware; exclude completion races. */
+static drv8701_port_status_t drv8701_start_sample(drv8701_handle_t *handle)
+{
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+    if (handle->irq.fault.latched || handle->adc_pending) {
+        port->ops.critical_exit(port->context, token);
+        return DRV8701_PORT_BUSY;
+    }
+
+    handle->adc_request_id++;
+    handle->irq.flags &= ~DRV8701_IRQ_ADC;
+    handle->adc_pending = true;
+    handle->adc_deadline_us = port->ops.get_time_us(port->context) +
+                              handle->config.timing.adc_timeout_us;
+    const drv8701_port_status_t status =
+        port->ops.start_adc(port->context, handle->adc_request_id);
+    if (status != DRV8701_PORT_PENDING) {
+        handle->adc_pending = false;
+    }
+    port->ops.critical_exit(port->context, token);
+    return status;
+}
+#endif
+
+drv8701_status_t drv8701_request_current(drv8701_handle_t *handle)
+{
+    const drv8701_status_t owner = drv8701_owner(handle);
+    if (owner != DRV8701_OK) {
+        return owner;
+    }
+#if DRV8701_CFG_ENABLE_CURRENT_SENSE
+    if ((handle->runtime.capabilities & DRV8701_CAP_CURRENT_SENSE) == 0U) {
+        return DRV8701_ERROR_UNSUPPORTED;
+    }
+    const drv8701_status_t admission = drv8701_ready(handle);
+    if (admission != DRV8701_OK) {
+        return admission;
+    }
+    const drv8701_port_status_t status = drv8701_start_sample(handle);
+    if (status == DRV8701_PORT_PENDING) {
+        drv8701_notify(handle);
+        return DRV8701_PENDING;
+    }
+    if (drv8701_fault_copy(handle).latched) {
+        return DRV8701_ERROR_FAULT_ACTIVE;
+    }
+    return status == DRV8701_PORT_BUSY ? DRV8701_ERROR_BUSY :
+           drv8701_lifecycle_error(handle);
+#else
+    return DRV8701_ERROR_UNSUPPORTED;
+#endif
+}
+
+/* =========================================================================
+ * API 15: drv8701_get_current
+ * ========================================================================= */
+
+drv8701_status_t drv8701_get_current(
+    const drv8701_handle_t *handle,
+    drv8701_current_sample_t *sample
+)
+{
+    if (handle == NULL || sample == NULL) {
+        return DRV8701_ERROR_INVALID_ARG;
+    }
+    if (!handle->runtime.initialized) {
+        return DRV8701_ERROR_NOT_INITIALIZED;
+    }
+#if DRV8701_CFG_ENABLE_CURRENT_SENSE
+    if ((handle->runtime.capabilities & DRV8701_CAP_CURRENT_SENSE) == 0U) {
+        return DRV8701_ERROR_UNSUPPORTED;
+    }
+    if (!handle->current_available) {
+        return DRV8701_ERROR_NO_DATA;
+    }
+    *sample = handle->current;
+    return DRV8701_OK;
+#else
+    return DRV8701_ERROR_UNSUPPORTED;
+#endif
+}
+
 /* =========================================================================
  * API 16: drv8701_get_fault
  * ========================================================================= */
@@ -1030,6 +1310,14 @@ bool drv8701_next_deadline(const drv8701_handle_t *handle, uint32_t *deadline_us
     if (rt->snapshot.reversal_pending) {
         drv8701_select_deadline(rt->reversal_deadline_us, &selected, &found);
     }
+    if (rt->snapshot.state == DRV8701_STATE_WAKING) {
+        drv8701_select_deadline(rt->recovery_deadline_us, &selected, &found);
+    }
+#if DRV8701_CFG_ENABLE_CURRENT_SENSE
+    if (handle->adc_pending) {
+        drv8701_select_deadline(handle->adc_deadline_us, &selected, &found);
+    }
+#endif
     if (found) {
         *deadline_us = selected;
     }
@@ -1124,6 +1412,34 @@ void drv8701_on_snsout(drv8701_handle_t *handle, bool active, uint32_t timestamp
 }
 
 /* =========================================================================
+ * API 25: drv8701_on_adc
+ * ========================================================================= */
+
+void drv8701_on_adc(drv8701_handle_t *handle, const drv8701_adc_sample_t *sample)
+{
+#if DRV8701_CFG_ENABLE_CURRENT_SENSE
+    if (handle == NULL || sample == NULL || !handle->runtime.initialized ||
+        (handle->runtime.capabilities & DRV8701_CAP_CURRENT_SENSE) == 0U) {
+        return;
+    }
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+
+    if (handle->adc_pending && !handle->irq.fault.latched &&
+        sample->request_id == handle->adc_request_id &&
+        (handle->irq.flags & DRV8701_IRQ_ADC) == 0U) {
+        handle->irq.adc = *sample;
+        handle->irq.flags |= DRV8701_IRQ_ADC;
+    }
+    port->ops.critical_exit(port->context, token);
+    drv8701_notify(handle);
+#else
+    (void)handle;
+    (void)sample;
+#endif
+}
+
+/* =========================================================================
  * API 20: drv8701_process
  * ========================================================================= */
 
@@ -1134,7 +1450,7 @@ static uint32_t drv8701_consume_irq(drv8701_handle_t *handle)
     const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
     const uint32_t flags = handle->irq.flags & ~DRV8701_IRQ_ARMED;
 
-    handle->irq.flags &= DRV8701_IRQ_ARMED;
+    handle->irq.flags &= DRV8701_IRQ_ARMED | DRV8701_IRQ_ADC;
     handle->runtime.snapshot.fault = handle->irq.fault;
     if ((flags & DRV8701_IRQ_SNS) != 0U) {
         handle->runtime.snapshot.current_limiting = handle->irq.snsout_active;
@@ -1200,9 +1516,57 @@ static drv8701_status_t drv8701_verify_wake(drv8701_handle_t *handle)
     return DRV8701_OK;
 }
 
+/* Restore adjustable targets; each confirmed write is remembered across retries. */
+static drv8701_port_status_t drv8701_restore_analog(drv8701_handle_t *handle)
+{
+    const drv8701_port_t *port = handle->config.port;
+    const uint32_t caps = handle->runtime.capabilities;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+    drv8701_port_status_t status = DRV8701_PORT_OK;
+
+    bool active = false;
+    if ((caps & DRV8701_CAP_FAULT_INPUT) != 0U) {
+        status = port->ops.read_fault(port->context, &active);
+        if (status == DRV8701_PORT_OK && active &&
+            (handle->irq.flags & DRV8701_IRQ_ARMED) != 0U) {
+            drv8701_latch_assertion(handle, port->ops.get_time_us(port->context));
+        }
+    }
+    if (status == DRV8701_PORT_OK &&
+        (active || (handle->irq.flags & DRV8701_IRQ_ASSERT) != 0U)) {
+        status = DRV8701_PORT_BUSY;
+    }
+    if (status == DRV8701_PORT_OK && (caps & DRV8701_CAP_VREF_CONTROL) != 0U &&
+        !handle->runtime.vref_restored) {
+        status = port->ops.write_vref(port->context, handle->runtime.snapshot.vref_uv);
+        handle->runtime.vref_restored = status == DRV8701_PORT_OK;
+    }
+    if (status == DRV8701_PORT_OK && (caps & DRV8701_CAP_IDRIVE_CONTROL) != 0U &&
+        !handle->runtime.idrive_restored) {
+        status = port->ops.write_idrive(port->context, handle->runtime.snapshot.idrive);
+        handle->runtime.idrive_restored = status == DRV8701_PORT_OK;
+    }
+    port->ops.critical_exit(port->context, token);
+    return status;
+}
+
 /* Complete wake only with neutral outputs and a verified fault input. */
 static drv8701_status_t drv8701_finish_wake(drv8701_handle_t *handle, bool recovery)
 {
+    const drv8701_port_status_t analog = drv8701_restore_analog(handle);
+    if (analog == DRV8701_PORT_BUSY) {
+        const drv8701_status_t fault = drv8701_process_irq(handle);
+        if (fault != DRV8701_OK) {
+            return fault;
+        }
+        const drv8701_port_t *port = handle->config.port;
+        handle->runtime.state_deadline_us = port->ops.get_time_us(port->context) +
+                                            DRV8701_ANALOG_RETRY_US;
+        return DRV8701_PENDING;
+    }
+    if (analog != DRV8701_PORT_OK) {
+        return drv8701_lifecycle_error(handle);
+    }
     const drv8701_status_t status = drv8701_verify_wake(handle);
     if (status != DRV8701_OK) {
         return status;
@@ -1223,6 +1587,8 @@ static drv8701_status_t drv8701_recovery_timeout(drv8701_handle_t *handle)
     const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
     handle->irq.flags &= ~DRV8701_IRQ_ARMED;
     handle->irq.fault.input_known = false;
+    handle->irq.fault.latched = true;
+    handle->runtime.snapshot.fault = handle->irq.fault;
     const bool ok = port->ops.force_disable(port->context) == DRV8701_PORT_OK;
     port->ops.critical_exit(port->context, token);
 
@@ -1249,10 +1615,6 @@ static drv8701_status_t drv8701_process_recovery(drv8701_handle_t *handle, uint3
     }
     if (handle->runtime.recovery_waking) {
         return drv8701_finish_wake(handle, true);
-    }
-    if ((handle->runtime.capabilities &
-         (DRV8701_CAP_VREF_CONTROL | DRV8701_CAP_IDRIVE_CONTROL)) != 0U) {
-        return drv8701_recovery_timeout(handle);
     }
     const drv8701_status_t status = drv8701_begin_wake(handle, true);
     if (status == DRV8701_PENDING) {
@@ -1294,6 +1656,9 @@ static drv8701_status_t drv8701_process_state(drv8701_handle_t *handle, uint32_t
             drv8701_mark(handle, DRV8701_EVENT_SLEEP_ENTERED);
             return DRV8701_OK;
         case DRV8701_STATE_WAKING:
+            if (drv8701_due(now, handle->runtime.recovery_deadline_us)) {
+                return drv8701_recovery_timeout(handle);
+            }
             return drv8701_due(now, handle->runtime.state_deadline_us) ?
                    drv8701_finish_wake(handle, false) : DRV8701_PENDING;
         case DRV8701_STATE_RECOVERING:
@@ -1322,6 +1687,86 @@ static drv8701_status_t drv8701_process_reversal(drv8701_handle_t *handle, uint3
     return status;
 }
 
+#if DRV8701_CFG_ENABLE_CURRENT_SENSE
+/* Take one accepted completion and retire its token under IRQ exclusion. */
+static bool drv8701_take_sample(drv8701_handle_t *handle, drv8701_adc_sample_t *sample)
+{
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+    const bool present = handle->adc_pending &&
+                         (handle->irq.flags & DRV8701_IRQ_ADC) != 0U;
+    if (present) {
+        *sample = handle->irq.adc;
+        handle->adc_pending = false;
+        handle->irq.flags &= ~DRV8701_IRQ_ADC;
+    }
+    port->ops.critical_exit(port->context, token);
+    return present;
+}
+
+/* Convert only qualified SO samples; clamp a below-offset estimate to zero. */
+static drv8701_current_sample_t drv8701_convert_sample(
+    const drv8701_current_config_t *config,
+    const drv8701_adc_sample_t *raw
+)
+{
+    drv8701_current_sample_t sample = {
+        .timestamp_us = raw->timestamp_us,
+        .voltage_uv = raw->voltage_uv,
+        .saturated = raw->saturated
+    };
+    if (!raw->drive_window_valid || raw->saturated) {
+        return sample;
+    }
+    const int64_t delta = (int64_t)raw->voltage_uv - config->amplifier_offset_uv;
+    const uint64_t product = drv8701_sense_product(config);
+    if (product == 0U) {
+        return sample;
+    }
+    const uint64_t ma = delta > 0 ?
+        ((uint64_t)delta * DRV8701_CURRENT_SCALE) / product : 0U;
+    if (ma > UINT32_MAX) {
+        sample.saturated = true;
+        return sample;
+    }
+    sample.current_ma = (uint32_t)ma;
+    sample.valid = true;
+    return sample;
+}
+
+/* Cancel an expired request; timeout alone does not imply a hardware fault. */
+static drv8701_status_t drv8701_adc_timeout(drv8701_handle_t *handle)
+{
+    if (!drv8701_quiesce_adc(handle)) {
+        return drv8701_lifecycle_error(handle);
+    }
+    handle->runtime.snapshot.last_error = DRV8701_ERROR_TIMEOUT;
+    drv8701_mark(handle, DRV8701_EVENT_ERROR);
+    return DRV8701_ERROR_TIMEOUT;
+}
+
+/* Process a completion before timeout only if acquisition itself met the deadline. */
+static drv8701_status_t drv8701_process_adc(drv8701_handle_t *handle, uint32_t now)
+{
+    drv8701_adc_sample_t raw = {0};
+    if (drv8701_take_sample(handle, &raw)) {
+        const uint32_t start = handle->adc_deadline_us - handle->config.timing.adc_timeout_us;
+        if ((uint32_t)(raw.timestamp_us - start) > handle->config.timing.adc_timeout_us) {
+            return drv8701_adc_timeout(handle);
+        }
+        handle->current = drv8701_convert_sample(&handle->config.current, &raw);
+        handle->current_available = true;
+        drv8701_mark(handle, DRV8701_EVENT_CURRENT_SAMPLE);
+        return DRV8701_OK;
+    }
+    if (!handle->adc_pending) {
+        return DRV8701_OK;
+    }
+    return drv8701_due(now, handle->adc_deadline_us) ?
+           drv8701_adc_timeout(handle) : DRV8701_PENDING;
+}
+#endif
+
 /* Deliver at most one callback per category; no unbounded queue drain. */
 static void drv8701_deliver(drv8701_handle_t *handle, uint32_t now)
 {
@@ -1336,7 +1781,12 @@ static void drv8701_deliver(drv8701_handle_t *handle, uint32_t now)
             const drv8701_event_t event = {
                 .type = (drv8701_event_type_t)i,
                 .timestamp_us = i == (unsigned int)DRV8701_EVENT_FAULT_ASSERTED ?
-                    handle->runtime.snapshot.fault.timestamp_us : now,
+                    handle->runtime.snapshot.fault.timestamp_us :
+#if DRV8701_CFG_ENABLE_CURRENT_SENSE
+                    i == (unsigned int)DRV8701_EVENT_CURRENT_SAMPLE ?
+                    handle->current.timestamp_us :
+#endif
+                    now,
                 .status = i == (unsigned int)DRV8701_EVENT_ERROR ?
                     handle->runtime.snapshot.last_error : DRV8701_OK
             };
@@ -1364,6 +1814,14 @@ drv8701_status_t drv8701_process(drv8701_handle_t *handle, uint32_t now_us)
         result = drv8701_poll_ready_fault(handle);
         if (result == DRV8701_OK) {
             result = drv8701_process_reversal(handle, now_us);
+#if DRV8701_CFG_ENABLE_CURRENT_SENSE
+            if (result == DRV8701_OK || result == DRV8701_PENDING) {
+                const drv8701_status_t adc = drv8701_process_adc(handle, now_us);
+                if (adc != DRV8701_OK) {
+                    result = adc;
+                }
+            }
+#endif
         }
     }
     drv8701_deliver(handle, now_us);

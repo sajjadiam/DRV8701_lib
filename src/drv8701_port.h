@@ -5,7 +5,9 @@
  * @details Defines physical output requests, capability flags, ADC results and callbacks supplied
  *     by the board integration. The core does not access MCU registers or scheduler APIs directly.
  *
- * @note All port operations are bounded and non-blocking. Except where explicitly marked ISR-safe,
+ * @note All port operations are bounded and non-blocking. Operations may be invoked
+ * inside a short critical section; completion sources must not call back
+ * synchronously from a port operation. Except where explicitly marked ISR-safe,
  *     operations execute in the serialized owner context.
  * @warning force_disable, critical_enter, critical_exit and notify_work must be safe when called in
  *     an ISR.

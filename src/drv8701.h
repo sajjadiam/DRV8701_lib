@@ -118,7 +118,7 @@ typedef enum {
 /** @brief Borrowed notification; use snapshot for associated latest data. */
 typedef struct {
     drv8701_event_type_t type; /**< Category. */
-    drv8701_time_t timestamp_us; /**< Processing time, except fault assertion uses observation time. */
+    drv8701_time_t timestamp_us; /**< Processing time; fault assertion and ADC sample use observation/acquisition time. */
     drv8701_status_t status; /**< Result associated with notification. */
 } drv8701_event_t;
 /**
@@ -167,7 +167,7 @@ typedef struct {
     uint32_t wakeup_us; /**< >= DRV8701_WAKE_MIN_US. */
     uint32_t sleep_us; /**< >= DRV8701_SLEEP_MIN_US. */
     uint32_t reversal_guard_us; /**< Minimum electrical neutral dwell, nonzero. */
-    uint32_t recovery_timeout_us; /**< Maximum recovery duration. */
+    uint32_t recovery_timeout_us; /**< Maximum recovery duration and wake restoration timeout. */
     uint32_t adc_timeout_us; /**< Acquisition timeout when enabled. */
 } drv8701_timing_config_t;
 /** @brief Immutable configuration copied by init; port object must outlive handle. */
@@ -216,6 +216,8 @@ typedef struct {
     bool initialized; /**< Resource ownership. */
     bool processing; /**< Reentrancy guard. */
     bool recovery_waking; /**< Recovery wake phase. */
+    bool vref_restored; /**< VREF target confirmed during the current wake. */
+    bool idrive_restored; /**< IDRIVE target confirmed during the current wake. */
 } drv8701_runtime_t;
 /** @brief ISR-shared mailbox; access only under the port synchronization contract. */
 typedef struct {
@@ -240,6 +242,7 @@ struct drv8701_handle {
     uint32_t adc_request_id; /**< Active/last acquisition token. */
     drv8701_time_t adc_deadline_us; /**< Capture timeout. */
     bool adc_pending; /**< Acquisition outstanding. */
+    bool current_available; /**< At least one processed sample record exists. */
 #endif
 };
 
@@ -331,9 +334,6 @@ drv8701_status_t drv8701_sleep(drv8701_handle_t *handle);
  *
  * @pre The driver is asleep or already ready and no fault latch prevents wake-up.
  * @note Execution context: serialized owner only; never from an ISR or a driver callback.
- * @note This development increment rejects adjustable VREF/IDRIVE boards until
- *     their wake-time restoration is implemented.
- * @retval DRV8701_ERROR_UNSUPPORTED Adjustable analog wake restoration is not implemented yet.
 
  * @see drv8701_sleep(), drv8701_process(), drv8701_recover()
  */
