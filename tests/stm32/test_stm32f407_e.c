@@ -4,6 +4,7 @@
 #include "stm32f4xx.h"
 
 #include <assert.h>
+#include <stddef.h>
 
 GPIO_TypeDef gpio_a, gpio_b;
 TIM_TypeDef tim_2, tim_3;
