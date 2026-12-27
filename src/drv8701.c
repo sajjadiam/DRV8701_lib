@@ -21,11 +21,18 @@
 #define DRV8701_IRQ_SNS_RELEASE UINT32_C(32)
 #define DRV8701_DRIVE_HISTORY UINT32_C(1)
 #define DRV8701_IRQ_ADC UINT32_C(64)
+#define DRV8701_IRQ_READY_OBSERVE UINT32_C(128)
+#define DRV8701_IRQ_RAW_ASSERT UINT32_C(256)
+#define DRV8701_IRQ_MONITOR_MASK (DRV8701_IRQ_ARMED | DRV8701_IRQ_READY_OBSERVE)
 #define DRV8701_ANALOG_RETRY_US UINT32_C(100)
 #define DRV8701_CURRENT_SCALE UINT64_C(1000000)
 
 _Static_assert(DRV8701_DUTY_MAX <= UINT16_MAX, "Duty must fit uint16_t");
 _Static_assert(DRV8701_EVENT_ERROR < 32, "Notification flags must fit uint32_t");
+
+/* Requires the port critical section; used by command admission and polling. */
+static void drv8701_observe_ready_fault_locked(drv8701_handle_t *handle,
+                                               bool active, uint32_t timestamp_us);
 
 /* =========================================================================
  * Shared driver lifecycle helpers
@@ -165,7 +172,7 @@ static drv8701_status_t drv8701_lifecycle_error(drv8701_handle_t *handle)
     const bool failed = port->ops.force_disable(port->context) != DRV8701_PORT_OK;
     const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
 
-    handle->irq.flags &= ~DRV8701_IRQ_ARMED;
+    handle->irq.flags &= ~DRV8701_IRQ_MONITOR_MASK;
     handle->irq.fault.input_known = false;
     handle->irq.fault.latched = true;
     handle->irq.fault.disable_failed |= failed;
@@ -319,7 +326,8 @@ static drv8701_status_t drv8701_validate_config(const drv8701_config_t *config, 
         !drv8701_optional_ops_valid(ops, caps)) {
         return DRV8701_ERROR_INVALID_ARG;
     }
-    if (!config->allow_unmonitored_fault && (caps & DRV8701_CAP_FAULT_INPUT) == 0U) {
+    if ((!config->allow_unmonitored_fault || config->external_ready_fault_qualification) &&
+        (caps & DRV8701_CAP_FAULT_INPUT) == 0U) {
         return DRV8701_ERROR_UNSUPPORTED;
     }
     if (((caps & DRV8701_CAP_SYNC_ADC) != 0U && (caps & DRV8701_CAP_CURRENT_SENSE) == 0U) ||
@@ -420,7 +428,7 @@ drv8701_status_t drv8701_deinit(drv8701_handle_t *handle)
     const drv8701_port_t *port = handle->config.port;
 
     const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
-    handle->irq.flags &= ~DRV8701_IRQ_ARMED;
+    handle->irq.flags &= ~DRV8701_IRQ_MONITOR_MASK;
     handle->irq.fault.input_known = false;
     const bool disabled = port->ops.force_disable(port->context) == DRV8701_PORT_OK;
     handle->irq.fault.disable_failed |= !disabled;
@@ -490,7 +498,7 @@ static drv8701_status_t drv8701_enter_sleep(drv8701_handle_t *handle)
     const drv8701_port_t *port = handle->config.port;
     const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
 
-    handle->irq.flags &= ~DRV8701_IRQ_ARMED;
+    handle->irq.flags &= ~DRV8701_IRQ_MONITOR_MASK;
     handle->irq.fault.input_known = false;
     const drv8701_port_status_t status = port->ops.set_sleep(port->context, false);
     port->ops.critical_exit(port->context, token);
@@ -720,14 +728,26 @@ static drv8701_status_t drv8701_apply(
             port->ops.critical_exit(port->context, token);
             return drv8701_lifecycle_error(handle);
         }
-        if (active) {
+        if ((handle->irq.flags & DRV8701_IRQ_READY_OBSERVE) != 0U) {
+            drv8701_observe_ready_fault_locked(handle, active,
+                                              port->ops.get_time_us(port->context));
+            if (active && output->duty != 0U) {
+                port->ops.critical_exit(port->context, token);
+                return DRV8701_ERROR_BUSY; /* New drive not accepted. */
+            }
+        } else if (active) {
             port->ops.critical_exit(port->context, token);
             drv8701_on_fault(handle, true, port->ops.get_time_us(port->context));
             return DRV8701_ERROR_FAULT_ACTIVE;
         }
     }
     const drv8701_port_status_t status = port->ops.apply_bridge(port->context, output);
+    const bool externally_qualified =
+        (handle->irq.flags & DRV8701_IRQ_READY_OBSERVE) != 0U;
     port->ops.critical_exit(port->context, token);
+    if (status == DRV8701_PORT_BUSY && externally_qualified && output->duty != 0U) {
+        return DRV8701_ERROR_BUSY; /* Port rejected without any side effect. */
+    }
     if (status != DRV8701_PORT_OK) {
         return drv8701_lifecycle_error(handle);
     }
@@ -1308,7 +1328,7 @@ bool drv8701_has_pending(const drv8701_handle_t *handle)
     }
     const drv8701_port_t *port = handle->config.port;
     const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
-    const bool irq = (handle->irq.flags & ~DRV8701_IRQ_ARMED) != 0U;
+    const bool irq = (handle->irq.flags & ~DRV8701_IRQ_MONITOR_MASK) != 0U;
     port->ops.critical_exit(port->context, token);
 
     uint32_t deadline = 0U;
@@ -1380,13 +1400,11 @@ bool drv8701_next_deadline(const drv8701_handle_t *handle, uint32_t *deadline_us
  * API 23: drv8701_on_fault
  * ========================================================================= */
 
-/* Latch a meaningful assertion while the notification producers are excluded. */
-static void drv8701_latch_assertion(drv8701_handle_t *handle, uint32_t timestamp_us)
+/* Record the raw level and independent assertion count under IRQ exclusion. */
+static bool drv8701_record_assertion(drv8701_fault_info_t *fault, uint32_t timestamp_us)
 {
-    const drv8701_port_t *port = handle->config.port;
-    drv8701_fault_info_t *fault = &handle->irq.fault;
-
-    if (!fault->input_known || !fault->active) {
+    const bool fresh = !fault->input_known || !fault->active;
+    if (fresh) {
         if (fault->count != UINT32_MAX) {
             fault->count++;
         }
@@ -1394,10 +1412,42 @@ static void drv8701_latch_assertion(drv8701_handle_t *handle, uint32_t timestamp
     }
     fault->active = true;
     fault->input_known = true;
-    fault->latched = true;
+    return fresh;
+}
+
+/* A qualified trip is independent of the current raw pin level. */
+static void drv8701_latch_trip_locked(drv8701_handle_t *handle)
+{
+    const drv8701_port_t *port = handle->config.port;
+    handle->irq.fault.latched = true;
     handle->irq.flags |= DRV8701_IRQ_ASSERT;
-    handle->irq.flags &= ~DRV8701_IRQ_ARMED;
-    fault->disable_failed |= port->ops.force_disable(port->context) != DRV8701_PORT_OK;
+    handle->irq.flags &= ~DRV8701_IRQ_MONITOR_MASK;
+    handle->irq.fault.disable_failed |= port->ops.force_disable(port->context) != DRV8701_PORT_OK;
+}
+
+/* Legacy fail-closed behavior, including the wake verification path. */
+static void drv8701_latch_assertion(drv8701_handle_t *handle, uint32_t timestamp_us)
+{
+    (void)drv8701_record_assertion(&handle->irq.fault, timestamp_us);
+    drv8701_latch_trip_locked(handle);
+}
+
+/* Opt-in READY observation only. No raw edge grants output or clears a latch. */
+static void drv8701_observe_ready_fault_locked(drv8701_handle_t *handle,
+                                               bool active, uint32_t timestamp_us)
+{
+    drv8701_fault_info_t *fault = &handle->irq.fault;
+    if (active) {
+        if (drv8701_record_assertion(fault, timestamp_us)) {
+            handle->irq.flags |= DRV8701_IRQ_RAW_ASSERT;
+        }
+    } else {
+        if (fault->active) {
+            handle->irq.flags |= DRV8701_IRQ_RELEASE;
+        }
+        fault->active = false;
+        fault->input_known = true;
+    }
 }
 
 void drv8701_on_fault(drv8701_handle_t *handle, bool active, uint32_t timestamp_us)
@@ -1409,7 +1459,9 @@ void drv8701_on_fault(drv8701_handle_t *handle, bool active, uint32_t timestamp_
     const drv8701_port_t *port = handle->config.port;
     const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
 
-    if (active && (handle->irq.flags & DRV8701_IRQ_ARMED) != 0U) {
+    if ((handle->irq.flags & DRV8701_IRQ_READY_OBSERVE) != 0U) {
+        drv8701_observe_ready_fault_locked(handle, active, timestamp_us);
+    } else if (active && (handle->irq.flags & DRV8701_IRQ_ARMED) != 0U) {
         drv8701_latch_assertion(handle, timestamp_us);
     } else if (!active && handle->irq.fault.active) {
         handle->irq.fault.active = false;
@@ -1418,6 +1470,30 @@ void drv8701_on_fault(drv8701_handle_t *handle, bool active, uint32_t timestamp_
     }
     port->ops.critical_exit(port->context, token);
     drv8701_notify(handle);
+}
+
+drv8701_status_t drv8701_trip_qualified_fault(drv8701_handle_t *handle)
+{
+    const drv8701_status_t admission = drv8701_owner(handle);
+    if (admission != DRV8701_OK) {
+        return admission;
+    }
+    if (!handle->config.external_ready_fault_qualification) {
+        return DRV8701_ERROR_UNSUPPORTED;
+    }
+
+    const drv8701_port_t *port = handle->config.port;
+    const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
+    drv8701_status_t result = DRV8701_ERROR_INVALID_STATE;
+    if (handle->irq.fault.latched) {
+        result = handle->irq.fault.disable_failed ? DRV8701_ERROR_PORT : DRV8701_OK;
+    } else if ((handle->irq.flags & DRV8701_IRQ_READY_OBSERVE) != 0U) {
+        drv8701_latch_trip_locked(handle);
+        result = handle->irq.fault.disable_failed ? DRV8701_ERROR_PORT : DRV8701_OK;
+    }
+    port->ops.critical_exit(port->context, token);
+    drv8701_notify(handle);
+    return result;
 }
 
 /* =========================================================================
@@ -1480,9 +1556,9 @@ static uint32_t drv8701_consume_irq(drv8701_handle_t *handle)
 {
     const drv8701_port_t *port = handle->config.port;
     const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
-    const uint32_t flags = handle->irq.flags & ~DRV8701_IRQ_ARMED;
+    const uint32_t flags = handle->irq.flags & ~DRV8701_IRQ_MONITOR_MASK;
 
-    handle->irq.flags &= DRV8701_IRQ_ARMED | DRV8701_IRQ_ADC;
+    handle->irq.flags &= DRV8701_IRQ_MONITOR_MASK | DRV8701_IRQ_ADC;
     handle->runtime.snapshot.fault = handle->irq.fault;
     if ((flags & DRV8701_IRQ_SNS) != 0U) {
         handle->runtime.snapshot.current_limiting = handle->irq.snsout_active;
@@ -1497,6 +1573,9 @@ static uint32_t drv8701_consume_irq(drv8701_handle_t *handle)
 static drv8701_status_t drv8701_process_irq(drv8701_handle_t *handle)
 {
     const uint32_t flags = drv8701_consume_irq(handle);
+    if ((flags & DRV8701_IRQ_RAW_ASSERT) != 0U) {
+        drv8701_mark(handle, DRV8701_EVENT_FAULT_ASSERTED);
+    }
     if ((flags & DRV8701_IRQ_RELEASE) != 0U) {
         drv8701_mark(handle, DRV8701_EVENT_FAULT_RELEASED);
     }
@@ -1551,6 +1630,9 @@ static drv8701_status_t drv8701_verify_wake(drv8701_handle_t *handle, bool recov
     handle->irq.fault.active = false;
     handle->irq.fault.input_known = monitored;
     handle->irq.fault.latched = false;
+    if (handle->config.external_ready_fault_qualification) {
+        handle->irq.flags |= DRV8701_IRQ_READY_OBSERVE;
+    }
     handle->runtime.snapshot.fault = handle->irq.fault;
     handle->runtime.snapshot.bridge = handle->config.model == DRV8701_MODEL_E ?
         DRV8701_BRIDGE_BRAKE : DRV8701_BRIDGE_COAST;
@@ -1621,7 +1703,7 @@ static drv8701_status_t drv8701_recovery_timeout(drv8701_handle_t *handle)
 {
     const drv8701_port_t *port = handle->config.port;
     const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
-    handle->irq.flags &= ~DRV8701_IRQ_ARMED;
+    handle->irq.flags &= ~DRV8701_IRQ_MONITOR_MASK;
     handle->irq.fault.input_known = false;
     handle->irq.fault.latched = true;
     handle->runtime.snapshot.fault = handle->irq.fault;
@@ -1670,15 +1752,24 @@ static drv8701_status_t drv8701_poll_ready_fault(drv8701_handle_t *handle)
     const drv8701_critical_token_t token = port->ops.critical_enter(port->context);
     bool active = false;
     const drv8701_port_status_t status = port->ops.read_fault(port->context, &active);
-    if (status == DRV8701_PORT_OK && active &&
-        (handle->irq.flags & DRV8701_IRQ_ARMED) != 0U) {
-        drv8701_latch_assertion(handle, port->ops.get_time_us(port->context));
+    if (status == DRV8701_PORT_OK) {
+        if ((handle->irq.flags & DRV8701_IRQ_READY_OBSERVE) != 0U) {
+            drv8701_observe_ready_fault_locked(handle, active,
+                                              port->ops.get_time_us(port->context));
+        } else if (active && (handle->irq.flags & DRV8701_IRQ_ARMED) != 0U) {
+            drv8701_latch_assertion(handle, port->ops.get_time_us(port->context));
+        }
     }
     port->ops.critical_exit(port->context, token);
     if (status != DRV8701_PORT_OK) {
         return drv8701_lifecycle_error(handle);
     }
-    return drv8701_process_irq(handle);
+    const drv8701_status_t result = drv8701_process_irq(handle);
+    if (result == DRV8701_OK && handle->config.external_ready_fault_qualification &&
+        handle->runtime.snapshot.fault.active) {
+        return DRV8701_PENDING; /* Do not advance a deferred nonzero drive. */
+    }
+    return result;
 }
 
 /* Advance lifecycle deadlines without blocking or trusting external timer delivery. */
@@ -1720,6 +1811,9 @@ static drv8701_status_t drv8701_process_reversal(drv8701_handle_t *handle, uint3
     }
     const drv8701_status_t status = drv8701_apply_drive(handle,
         handle->runtime.target_direction, handle->runtime.target_duty);
+    if (status == DRV8701_ERROR_BUSY && handle->config.external_ready_fault_qualification) {
+        return DRV8701_PENDING;
+    }
     handle->runtime.snapshot.reversal_pending = false;
     return status;
 }

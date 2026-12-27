@@ -12,6 +12,7 @@ typedef struct {
     bool awake;
     bool fail_init;
     bool fail_apply;
+    bool apply_busy_once;
     bool fault_active;
     unsigned int callbacks;
     drv8701_handle_t *handle;
@@ -54,6 +55,10 @@ static drv8701_port_status_t mock_sleep(void *context, bool awake)
 static drv8701_port_status_t mock_apply(void *context, const drv8701_bridge_output_t *output)
 {
     mock_t *mock = context;
+    if (mock->apply_busy_once) {
+        mock->apply_busy_once = false;
+        return DRV8701_PORT_BUSY;
+    }
     mock->output = *output;
     return mock->fail_apply ? DRV8701_PORT_ERROR : DRV8701_PORT_OK;
 }
@@ -336,6 +341,85 @@ static void test_fault_recovery(void)
     assert(drv8701_deinit(&handle) == DRV8701_OK);
 }
 
+/* The opt-in changes verified READY only; no automatic trip or replay on raw release. */
+static void test_external_ready_fault_qualification(void)
+{
+    mock_t mock = {0};
+    drv8701_port_t port = make_port(&mock);
+    drv8701_config_t config = make_config(&port);
+    config.external_ready_fault_qualification = true;
+    drv8701_handle_t handle = {0};
+    drv8701_fault_info_t fault;
+    drv8701_snapshot_t snapshot;
+    ready(&handle, &mock, &config);
+    assert(drv8701_drive(&handle, DRV8701_DIRECTION_FORWARD, 4200U) == DRV8701_OK);
+
+    mock.fault_active = true;
+    drv8701_on_fault(&handle, true, mock.now);
+    assert(drv8701_get_fault(&handle, &fault) == DRV8701_OK);
+    assert(fault.input_known && fault.active && !fault.latched && fault.count == 1U);
+    assert(mock.awake && mock.inhibits == 0U);
+    assert(step(&handle, &mock, 100U) == DRV8701_PENDING);
+    assert(drv8701_set_duty(&handle, 5000U) == DRV8701_ERROR_BUSY);
+    assert(mock.output.duty == 4200U);
+    assert(drv8701_get_fault(&handle, &fault) == DRV8701_OK && fault.count == 1U);
+
+    mock.fault_active = false;
+    drv8701_on_fault(&handle, false, mock.now);
+    assert(step(&handle, &mock, 100U) == DRV8701_OK);
+    assert(drv8701_get_fault(&handle, &fault) == DRV8701_OK);
+    assert(fault.input_known && !fault.active && !fault.latched && fault.count == 1U);
+    assert(mock.awake && mock.inhibits == 0U && mock.output.duty == 4200U);
+    mock.apply_busy_once = true;
+    assert(drv8701_set_duty(&handle, 5000U) == DRV8701_ERROR_BUSY);
+    assert(mock.output.duty == 4200U && mock.inhibits == 0U);
+    assert(drv8701_set_duty(&handle, 5000U) == DRV8701_OK);
+
+    /* Poll fallback observes a second assertion without any IRQ. */
+    mock.fault_active = true;
+    assert(step(&handle, &mock, 100U) == DRV8701_PENDING);
+    assert(drv8701_get_fault(&handle, &fault) == DRV8701_OK);
+    assert(fault.active && !fault.latched && fault.count == 2U);
+    assert(drv8701_brake(&handle) == DRV8701_OK && mock.output.duty == 0U);
+    mock.fault_active = false;
+    assert(step(&handle, &mock, 100U) == DRV8701_OK);
+    assert(drv8701_trip_qualified_fault(&handle) == DRV8701_OK);
+    assert(!mock.awake && mock.inhibits == 1U);
+    assert(drv8701_get_snapshot(&handle, &snapshot) == DRV8701_OK);
+    assert(snapshot.fault.latched && !snapshot.fault.active && snapshot.fault.count == 2U);
+    assert(snapshot.bridge == DRV8701_BRIDGE_DISABLED && snapshot.duty == 0U);
+    assert(drv8701_trip_qualified_fault(&handle) == DRV8701_OK && mock.inhibits == 1U);
+    assert(step(&handle, &mock, 100U) == DRV8701_ERROR_FAULT_ACTIVE);
+    assert(drv8701_wake_up(&handle) == DRV8701_ERROR_FAULT_ACTIVE);
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+}
+
+static void test_external_fault_wake_and_port_error(void)
+{
+    mock_t mock = {0};
+    drv8701_port_t port = make_port(&mock);
+    drv8701_config_t config = make_config(&port);
+    config.external_ready_fault_qualification = true;
+    drv8701_handle_t handle = {0};
+    assert(drv8701_init(&handle, &config) == DRV8701_PENDING);
+    assert(step(&handle, &mock, 100U) == DRV8701_OK);
+    drv8701_on_fault(&handle, true, mock.now); /* Sleep assertion is not meaningful. */
+    assert(!handle.irq.fault.latched && handle.irq.fault.count == 0U);
+    assert(drv8701_trip_qualified_fault(&handle) == DRV8701_ERROR_INVALID_STATE);
+    assert(drv8701_wake_up(&handle) == DRV8701_PENDING);
+    mock.fault_active = true;
+    assert(step(&handle, &mock, 1000U) == DRV8701_ERROR_FAULT_ACTIVE);
+    assert(handle.irq.fault.latched && !mock.awake);
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+
+    mock = (mock_t){0};
+    ready(&handle, &mock, &config);
+    mock.fail_apply = true;
+    assert(drv8701_drive(&handle, DRV8701_DIRECTION_FORWARD, 1000U) == DRV8701_ERROR_PORT);
+    assert(handle.irq.fault.latched && !mock.awake);
+    assert(drv8701_deinit(&handle) == DRV8701_OK);
+}
+
 /* Verify wake rejects a fault even when no GPIO edge reached the owner. */
 static void test_wake_fault(void)
 {
@@ -609,6 +693,8 @@ int main(void)
     test_port_error();
     test_bridge();
     test_fault_recovery();
+    test_external_ready_fault_qualification();
+    test_external_fault_wake_and_port_error();
     test_wake_fault();
     test_deadline_wrap();
     test_inhibit_failure();

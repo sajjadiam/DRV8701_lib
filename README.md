@@ -132,3 +132,8 @@ The fixture is single-threaded; it does not validate real interrupt races or ele
 - [Doxygen documenting the code](https://www.doxygen.nl/manual/docblocks.html).
 
 For behavioral detail, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Code contributions follow [`docs/CODING_GUIDELINES.md`](docs/CODING_GUIDELINES.md).
+
+
+## Optional external READY nFAULT qualification
+
+`external_ready_fault_qualification` defaults to false. The default immediate fault inhibit is unchanged. The opt-in is for a board with independently validated bounded fault qualification and critical protection. It is effective only after verified wake; raw READY assertions are observations, not qualified trips. Nonzero output writes are rejected while the raw input is active; neutral requests remain available. A qualified owner calls `drv8701_trip_qualified_fault()` even if the raw pin has released. This immediately invokes force-disable and latches; no automatic grant, recovery or restart is introduced. Polling is a fallback, not lossless edge capture. A port must return BUSY without side effects for a racing raw-only nonzero-write interlock. Port errors and wake faults remain fail-closed. Snapshot duty is commanded, not measured. Rebuild all translation units against the same configuration layout. See TI SLVSCX5B section 7.3.13, Table 7: https://www.ti.com/lit/ds/symlink/drv8701.pdf . No qualification timing defaults are assigned by the library.

@@ -106,7 +106,7 @@ typedef enum {
     DRV8701_EVENT_BRIDGE_CHANGED, /**< Commanded bridge changed. */
     DRV8701_EVENT_PWM_CHANGED, /**< Applied PWM configuration changed. */
     DRV8701_EVENT_FAULT_ASSERTED, /**< Fault observed, even if already released. */
-    DRV8701_EVENT_FAULT_RELEASED, /**< Observed release; latch remains. */
+    DRV8701_EVENT_FAULT_RELEASED, /**< Observed release; does not clear a latch. */
     DRV8701_EVENT_FAULT_RECOVERED, /**< Explicit recovery completed, no motion. */
     DRV8701_EVENT_CURRENT_LIMIT_ASSERTED, /**< SNSOUT observed active. */
     DRV8701_EVENT_CURRENT_LIMIT_RELEASED, /**< SNSOUT observed inactive. */
@@ -180,6 +180,7 @@ typedef struct {
     drv8701_timing_config_t timing; /**< Guard intervals. */
     const drv8701_port_t *port; /**< Immutable port descriptor. */
     bool allow_unmonitored_fault; /**< Explicit opt-out of mandatory nFAULT. */
+    bool external_ready_fault_qualification; /**< Default false. READY raw observation; owner must qualify and trip. */
     drv8701_event_callback_t callback; /**< Optional notification sink. */
     void *user_context; /**< Callback context. */
 } drv8701_config_t;
@@ -791,9 +792,12 @@ bool drv8701_next_deadline(const drv8701_handle_t *handle, drv8701_time_t *deadl
 /**
  * @brief Reports a normalized nFAULT observation to the driver.
  *
- * @details Captures the observation and, on a meaningful assertion, latches the fault independently
- *     of notification delivery and invokes the dominant emergency inhibit. Release does not clear
- *     the software latch. The owner processes deferred state and callbacks later.
+ * @details Default: meaningful assertion latches and invokes dominant inhibit independently
+ *     of notifications. Explicit external_ready_fault_qualification changes only verified READY:
+ *     raw assertions/releases update diagnostics without latching; the owner must qualify them
+ *     and invoke drv8701_trip_qualified_fault(). Wake verification, port errors and existing
+ *     latches remain fail-closed. Release never clears a latch or issues a grant.
+ *     Callbacks and snapshot counters are coalesced, not lossless edge qualification.
  *
  * @param[in,out] handle Pointer to the initialized driver instance.
  * @param[in] active True for asserted nFAULT (physical low); false for deasserted nFAULT.
@@ -807,6 +811,21 @@ bool drv8701_next_deadline(const drv8701_handle_t *handle, drv8701_time_t *deadl
  * @see drv8701_get_fault(), drv8701_recover(), drv8701_port_ops_t
  */
 void drv8701_on_fault(drv8701_handle_t *handle, bool active, drv8701_time_t timestamp_us);
+
+/**
+ * @brief Immediately latch and inhibit an externally qualified READY fault.
+ * @pre Serialized owner; opt-in external READY qualification; independently qualified event.
+ * @return OK after successful inhibit (including an existing successful latch),
+ *         ERROR_PORT if inhibit failed; deferred FAULT state is serviced by process().
+ * @note Does not fabricate a raw assertion, clear a latch or restore drive.
+ *       A qualified trip remains valid even when nFAULT has returned high.
+ * @warning Never enable the opt-in without a complete bounded fault classifier,
+ *          loss-aware edge capture, independent critical protection and board interlocks.
+ *          The owner must not interpret raw high as clearance or a new grant.
+ *          The port must reject a racing nonzero write with BUSY and no side effects
+ *          for a raw-only interlock; actual port failures remain ERROR.
+ */
+drv8701_status_t drv8701_trip_qualified_fault(drv8701_handle_t *handle);
 /**
  * @brief Reports a normalized SNSOUT observation.
  *
